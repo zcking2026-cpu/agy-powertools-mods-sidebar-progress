@@ -1,9 +1,50 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 export const PLUGIN_ID = 'agy-powertools-mods-sidebar-progress';
 const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const LOCAL_WINDOWS_DRIVE_TYPES = new Set(['Fixed', 'Removable', 'Ram', 'CDRom']);
+const DRIVE_CACHE_TTL_MS = 60_000;
+
+let cachedWinDrives = null;
+let cachedWinDrivesAtMs = 0;
+
+export function parseWindowsDriveInfoOutput(output) {
+  const map = new Map();
+  for (const line of String(output || '').split(/\r?\n/)) {
+    const m = line.trim().match(/^([a-zA-Z]):\\?=([A-Za-z]+)$/);
+    if (m) {
+      map.set(m[1].toUpperCase(), m[2]);
+    }
+  }
+  return map;
+}
+
+export function defaultResolveWindowsDriveTypes() {
+  const now = Date.now();
+  if (cachedWinDrives && (now - cachedWinDrivesAtMs) < DRIVE_CACHE_TTL_MS) {
+    return cachedWinDrives;
+  }
+  try {
+    const out = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', "[System.IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name + '=' + $_.DriveType }"],
+      { encoding: 'utf8', windowsHide: true, timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    cachedWinDrives = parseWindowsDriveInfoOutput(out);
+    cachedWinDrivesAtMs = now;
+    return cachedWinDrives;
+  } catch {
+    return null;
+  }
+}
+
+export function clearWindowsDriveTypeCache() {
+  cachedWinDrives = null;
+  cachedWinDrivesAtMs = 0;
+}
 
 export function isValidConversationId(id) {
   return typeof id === 'string' && SAFE_ID_RE.test(id);
@@ -39,6 +80,29 @@ export function isSafeLocalWorkspacePath(inputPath, platform = process.platform)
     if (!/^[a-zA-Z]:\\/.test(resolved)) return false;
   }
   return true;
+}
+
+export function isLocalDiskWorkspacePath(inputPath, {
+  platform = process.platform,
+  resolveDriveTypes = defaultResolveWindowsDriveTypes
+} = {}) {
+  if (!isSafeLocalWorkspacePath(inputPath, platform)) return false;
+  if (platform !== 'win32') return true;
+
+  let candidate = String(inputPath).trim();
+  if (/^file:\/\//i.test(candidate)) {
+    candidate = decodeFileUri(candidate, platform);
+    if (!candidate) return false;
+  }
+  const resolved = path.win32.resolve(candidate);
+  const m = resolved.match(/^([a-zA-Z]):\\/);
+  if (!m) return false;
+
+  const driveLetter = m[1].toUpperCase();
+  const driveMap = typeof resolveDriveTypes === 'function' ? resolveDriveTypes() : null;
+  if (!(driveMap instanceof Map)) return false;
+  const driveType = driveMap.get(driveLetter);
+  return Boolean(driveType && LOCAL_WINDOWS_DRIVE_TYPES.has(driveType));
 }
 
 export function decodeFileUri(uri, platform = process.platform) {

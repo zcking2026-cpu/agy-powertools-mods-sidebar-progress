@@ -36,6 +36,16 @@ test('normalizeNativeSteps counts done ONLY in numerator and separates skipped',
   assert.equal(res.hasFailedStep, false);
   assert.equal(res.currentStepIndex, 4);
   assert.equal(res.currentStepTitle, 'Step 4');
+
+  // F-011: Exact native 'done' only — completion aliases do NOT inflate numerator
+  const strict = normalizeNativeSteps([
+    { title: 'Exact done', status: 'done' },
+    { title: 'Alias completed', status: 'completed' },
+    { title: 'Alias complete', status: 'complete' }
+  ]);
+  assert.equal(strict.completedSteps, 1);
+  assert.equal(strict.totalSteps, 3);
+  assert.equal(strict.remainingSteps, 2);
 });
 
 test('parseChecklistMarkdown counts leaf checkboxes only', () => {
@@ -409,6 +419,35 @@ test('shallow cache eviction preserves completed deep scan results and prevents 
     assert.equal(afterEvictEx.scanStatus, 'budget_exhausted');
     assert.equal(afterEvictEx.deepAttempted, true);
     assert.equal(reader.scheduleDeepScan(cidExhausted, () => { exhaustedCb++; }), false);
+  } finally {
+    fs.rmSync(appDir, { recursive: true, force: true });
+  }
+});
+
+test('malformed recent update_steps record does not hide earlier valid checklist (F-010)', () => {
+  const appDir = mkAppDir();
+  try {
+    const cid = 'conv-malformed-recent';
+    const lines = [
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'update_steps', args: { steps: [{ title: 'Valid 1', status: 'done' }, { title: 'Valid 2', status: 'pending' }] } }]
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'update_steps', args: { steps: [{ title: '' }, { nope: true }] } }]
+      })
+    ].join('\n') + '\n';
+    writeBrainFile(appDir, cid, '.system_generated/logs/transcript.jsonl', lines);
+
+    const reader = createStepReader({ appDataDir: appDir });
+    const res = reader.readConversationSteps(cid);
+    assert.equal(res.scanStatus, 'found');
+    assert.equal(res.completedSteps, 1);
+    assert.equal(res.totalSteps, 2);
+    assert.equal(res.currentStepTitle, 'Valid 2');
   } finally {
     fs.rmSync(appDir, { recursive: true, force: true });
   }

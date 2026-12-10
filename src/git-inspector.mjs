@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
-import { isSafeLocalWorkspacePath, normalizeWorkspaceKey } from './paths.mjs';
+import { isLocalDiskWorkspacePath, normalizeWorkspaceKey } from './paths.mjs';
 
 export const MIN_GIT_VERSION = Object.freeze([2, 38, 0]);
 const DEFAULT_TTL_MS = 15_000;
@@ -180,7 +180,8 @@ export function createGitInspector({
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxConcurrency = DEFAULT_MAX_CONCURRENCY,
   env = process.env,
-  execGit = null
+  execGit = null,
+  resolveDriveTypes = undefined
 } = {}) {
   const runGit = typeof execGit === 'function' ? execGit : defaultExecGit(gitBin, timeoutMs, env);
   const cache = new Map();
@@ -213,7 +214,8 @@ export function createGitInspector({
   }
 
   async function inspect(workspacePath, { force = false } = {}) {
-    if (!isSafeLocalWorkspacePath(workspacePath)) {
+    const driveOpts = resolveDriveTypes ? { resolveDriveTypes } : {};
+    if (!isLocalDiskWorkspacePath(workspacePath, driveOpts)) {
       return buildResult({ probeError: 'unsupported_network_workspace' });
     }
     const key = normalizeWorkspaceKey(workspacePath);

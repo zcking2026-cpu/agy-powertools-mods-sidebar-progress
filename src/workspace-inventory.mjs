@@ -4,6 +4,7 @@ import {
   decodeFileUri,
   displayNameFromWorkspacePath,
   getAntigravityDataDir,
+  isLocalDiskWorkspacePath,
   isValidConversationId,
   normalizeWorkspaceKey
 } from './paths.mjs';
@@ -41,10 +42,13 @@ function buildDbEntryStamp(dbStat, walStat) {
 
 export function createHostWorkspaceScanner(appDataDir = getAntigravityDataDir(), {
   maxDbPerPass = DEFAULT_MAX_DB_PER_PASS,
-  maxAnnotationsPerPass = DEFAULT_MAX_ANNOTATIONS_PER_PASS
+  maxAnnotationsPerPass = DEFAULT_MAX_ANNOTATIONS_PER_PASS,
+  resolveDriveTypes = undefined,
+  readDbMetadata = readConversationDbMetadata
 } = {}) {
   const annIndex = new Map();
   const dbIndex = new Map();
+  const driveOpts = resolveDriveTypes ? { resolveDriveTypes } : {};
 
   function scanPass() {
     const found = new Map();
@@ -53,6 +57,7 @@ export function createHostWorkspaceScanner(appDataDir = getAntigravityDataDir(),
 
     const registerDir = (decoded, source) => {
       if (!decoded) return '';
+      if (!isLocalDiskWorkspacePath(decoded, driveOpts)) return '';
       const key = normalizeWorkspaceKey(decoded);
       if (!key) return '';
       if (!isExistingDirectory(decoded)) return '';
@@ -123,6 +128,7 @@ export function createHostWorkspaceScanner(appDataDir = getAntigravityDataDir(),
     // 2. Incremental scan of conversations/*.db (+ -wal change detection) via zero-write temp staging
     const convDir = path.join(appDataDir, 'conversations');
     let totalDbCount = 0;
+    let failedDbCount = 0;
     try {
       if (fs.statSync(convDir).isDirectory()) {
         const dbFiles = [];
@@ -130,7 +136,7 @@ export function createHostWorkspaceScanner(appDataDir = getAntigravityDataDir(),
         for (const name of fs.readdirSync(convDir)) {
           if (!name.endsWith('.db')) continue;
           const cid = name.slice(0, -3);
-          if (!isValidConversationId(cid)) continue;
+          if (!isValidConversationId(cid) || /autocommit/i.test(cid)) continue;
           const fullDbPath = path.join(convDir, name);
           const dbStat = statFileStamp(fullDbPath);
           if (!dbStat) continue;
@@ -155,7 +161,18 @@ export function createHostWorkspaceScanner(appDataDir = getAntigravityDataDir(),
           if (dbBudget <= 0) break;
           dbBudget--;
 
-          const meta = readConversationDbMetadata(item.cid, { appDataDir });
+          const meta = readDbMetadata(item.cid, { appDataDir });
+          const isPermanentSkip = !meta.ok && (
+            meta.skippedReason === 'db_too_large'
+            || meta.skippedReason === 'invalid_conversation_id'
+            || meta.skippedReason === 'sqlite_unavailable'
+          );
+          if (!meta.ok && !isPermanentSkip) {
+            // Do not cache retryable staging/read failures; keep visible in coverage so next pass retries
+            dbIndex.delete(item.cid);
+            failedDbCount++;
+            continue;
+          }
           dbIndex.set(item.cid, {
             stamp: item.stamp,
             ok: Boolean(meta.ok),
@@ -191,7 +208,7 @@ export function createHostWorkspaceScanner(appDataDir = getAntigravityDataDir(),
 
     const indexedDbCount = dbIndex.size;
     const indexedAnnCount = annIndex.size;
-    const complete = indexedDbCount >= totalDbCount && indexedAnnCount >= totalAnnCount;
+    const complete = failedDbCount === 0 && indexedDbCount >= totalDbCount && indexedAnnCount >= totalAnnCount;
 
     return {
       workspaces: [...found.values()],
@@ -200,6 +217,7 @@ export function createHostWorkspaceScanner(appDataDir = getAntigravityDataDir(),
       scanCoverage: {
         indexedDbCount,
         totalDbCount,
+        failedDbCount,
         indexedAnnCount,
         totalAnnCount,
         complete

@@ -3,6 +3,7 @@ export const TASK_STATUS_PRIORITY = Object.freeze([
   'needs_condition',
   'interrupted',
   'running',
+  'in_progress',
   'paused',
   'unknown',
   'completed',

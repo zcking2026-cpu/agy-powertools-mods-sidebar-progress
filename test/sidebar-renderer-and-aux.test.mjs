@@ -22,7 +22,7 @@ import { createSidebarRenderer } from '../src/sidebar-renderer.js';
 import { startAuxPaneServer } from '../src/aux-pane-server.mjs';
 import { applyOverrideAction, readOverrides, updateOverrides } from '../src/overrides-store.mjs';
 import { buildSharedSnapshot } from '../src/view-model.mjs';
-import { startSidecar } from '../src/sidecar-main.mjs';
+import { mergeTelemetryAndDiskState, startSidecar } from '../src/sidecar-main.mjs';
 
 class MockElement {
   constructor(tag, doc) {
@@ -53,6 +53,17 @@ class MockElement {
     child.parentNode = this;
     this.children.push(child);
     this.doc?._notifyMutation?.({ type: 'childList', target: this, addedNodes: [child], removedNodes: [] });
+    return child;
+  }
+  get firstChild() {
+    return this.children[0] || null;
+  }
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx !== -1) {
+      this.children.splice(idx, 1);
+      child.parentNode = null;
+    }
     return child;
   }
   remove() {
@@ -655,6 +666,86 @@ test('Aux Pane server enforces constant-time token auth and supports no-CDP work
     const clientJs = await (await fetch(`${srv.url}/aux-client.js`)).text();
     assert.equal(clientJs.includes('enforceStopCheckpoint'), false);
 
+    // F-009: Execute Aux client UI against the live HTTP server to verify setting AND clearing a task override via rendered controls
+    const setTaskRes = await fetch(`${srv.url}/api/action`, {
+      method: 'POST',
+      headers: { 'x-sidecar-token': token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'set_task_override',
+        workspacePath: wsDir,
+        conversationId: 'conv-aux-ui',
+        status: 'completed',
+        currentTotalSteps: 4
+      })
+    });
+    assert.equal(setTaskRes.status, 200);
+
+    // Render aux-client.js in a minimal VM DOM against a snapshot with hasManualOverride=true and click "恢复自动"
+    const auxDoc = new MockDocument();
+    const appDiv = auxDoc.createElement('div');
+    appDiv.setAttribute('id', 'app');
+    auxDoc.body.appendChild(appDiv);
+    const auxActionsSent = [];
+    let taskHasOverride = true;
+    const auxSandbox = {
+      document: auxDoc,
+      location: { search: `?token=${token}` },
+      URLSearchParams,
+      setInterval: () => 0,
+      prompt: () => '',
+      fetch: async (urlPath, init = {}) => {
+        if (urlPath === '/api/action') {
+          const body = JSON.parse(init.body || '{}');
+          auxActionsSent.push(body);
+          if (body.type === 'clear_task_override') taskHasOverride = false;
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            cdpStatus: { connected: false },
+            noCdpNotice: '',
+            settings: { showConversationBadges: true },
+            projects: [{
+              workspaceKey: 'd:/aux/demo',
+              workspacePath: wsDir,
+              displayName: 'demo',
+              ignored: false,
+              totalVisibleTasks: 1,
+              completedTaskCount: taskHasOverride ? 1 : 0,
+              remainingTaskCount: taskHasOverride ? 0 : 1,
+              unknownTaskCount: 0,
+              progressBadge: { visible: true, tone: 'success', text: '✓ 完1' },
+              git: { badgeText: 'GH ✓', badgeTone: 'success' },
+              tasks: [{
+                conversationId: 'conv-aux-ui',
+                taskKey: 'conv-aux-ui',
+                title: 'UI Test Task',
+                archived: false,
+                hasManualOverride: taskHasOverride,
+                overrideSuspended: false,
+                totalSteps: 4,
+                completedSteps: 4,
+                remainingSteps: 0,
+                badge: { visible: true, tone: 'success', text: '✓' }
+              }]
+            }]
+          })
+        };
+      }
+    };
+    vm.runInNewContext(clientJs, auxSandbox);
+    await new Promise((r) => setTimeout(r, 20));
+    const restoreBtn = appDiv.querySelectorAll('button').find((b) => b.textContent === '恢复自动');
+    assert.ok(restoreBtn, 'Aux UI must render 恢复自动 button when hasManualOverride is true');
+    restoreBtn.dispatch('click', { isTrusted: true });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(auxActionsSent.length, 1);
+    assert.equal(auxActionsSent[0].type, 'clear_task_override');
+    assert.equal(auxActionsSent[0].conversationId, 'conv-aux-ui');
+    assert.equal(appDiv.querySelectorAll('button').some((b) => b.textContent === '恢复自动'), false);
+
     // F-015: Malformed request target returns HTTP 400 without crashing the server, and subsequent authenticated snapshot succeeds
     const rawResp = await new Promise((resolve, reject) => {
       const sock = net.createConnection({ host: '127.0.0.1', port: srv.port }, () => {
@@ -818,5 +909,163 @@ test('Sidecar background refresh survives exhausted transient override read erro
     process.off('unhandledRejection', onUnhandled);
     await runtime.stop();
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('active agent reports independently without Redux, multi-Hub preserves live provenance, excluded IDs stay excluded, and DB errors merge into historical Redux rows (F-003..F-006)', async () => {
+  // 1. F-003: Page-World observer with NO Redux store still emits active agent conversation with fromLiveAgent=true
+  const emitted = [];
+  const agentOnlyProvider = {
+    getState: () => ({
+      conversationId: 'conv-agent-only',
+      status: 2,
+      waitingSteps: [{ idx: 1 }],
+      turns: [{ startStepIndex: 0 }],
+      trajectorySlice: {
+        stepsSlice: { startIndex: 0 },
+        stepsInSlice: [{
+          status: 9,
+          metadata: { toolCall: { name: 'run_command' } },
+          step: { case: 'plannerResponse', value: { toolCalls: [{ name: 'update_steps', args: { steps: [{ title: 'A', status: 'done' }, { title: 'B', status: 'in_progress' }] } }] } }
+        }]
+      }
+    }),
+    subscribe: () => () => {}
+  };
+  const fakeEl = {
+    __reactFiber$agentOnly: {
+      tag: 10,
+      memoizedProps: { value: { cascadeContext: { state: { agentStateProvider: agentOnlyProvider } } } },
+      return: null
+    }
+  };
+  const mockDoc = {
+    body: { firstElementChild: fakeEl },
+    querySelector: (sel) => (sel.includes('Message input') ? fakeEl : null),
+    querySelectorAll: (sel) => (sel.includes('Message input') ? [fakeEl] : [])
+  };
+  const router = createTelemetryRouter({
+    expectedTargetId: 'hub-agent-only',
+    onTelemetry: (snap) => emitted.push(snap)
+  });
+  const sandbox = {
+    document: mockDoc,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    decodeURIComponent,
+    [TELEMETRY_BINDING_NAME]: (raw) => assert.equal(router.handleBindingCall({ targetId: 'hub-agent-only', payload: raw }), true)
+  };
+  sandbox.globalThis = sandbox;
+  try {
+    vm.runInNewContext(PAGE_WORLD_OBSERVER_EXPRESSION, sandbox);
+  } finally {
+    sandbox.__ptmodSpPageDispose?.();
+  }
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].conversations.length, 1);
+  assert.equal(emitted[0].conversations[0].id, 'conv-agent-only');
+  assert.equal(emitted[0].conversations[0].fromLiveAgent, true);
+  assert.equal(emitted[0].conversations[0].waiting, true);
+
+  // Resolve active-agent-only record through host inventory mapping
+  const mergedAgentOnly = mergeTelemetryAndDiskState({
+    telemetryList: emitted,
+    hostScanned: {
+      workspaces: [{ workspaceKey: 'd:/p/a', workspacePath: 'D:\\p\\a', displayName: 'a' }],
+      conversationToWorkspace: { 'conv-agent-only': 'd:/p/a' },
+      scannedConversations: []
+    }
+  });
+  assert.equal(mergedAgentOnly.nativeConversationsByWorkspace.get('d:/p/a').length, 1);
+  assert.equal(mergedAgentOnly.nativeConversationsByWorkspace.get('d:/p/a')[0].waiting, true);
+
+  // 2. F-004 + F-005 + F-006: Multi-Hub target reversal, excluded side-question suppression, and historical DB lastGenError fallback
+  const hubWithLive = {
+    capturedAtMs: 5000,
+    projects: [{ projectId: 'p1', name: 'demo', folderUri: 'file:///d:/p/demo' }],
+    headers: [],
+    resolvedHeaders: [],
+    excludedConversationIds: ['conv-side-q'],
+    conversations: [
+      {
+        id: 'conv-shared',
+        title: 'Shared Live',
+        workspaceUri: 'file:///d:/p/demo',
+        status: 2,
+        waiting: true,
+        waitingToolName: 'run_command',
+        lastModifiedMs: 4000,
+        liveUpdateSteps: [{ title: 'Step 1', status: 'done' }, { title: 'Step 2', status: 'pending' }],
+        lastGenError: '',
+        fromLiveAgent: true
+      },
+      {
+        id: 'conv-hist-err',
+        title: 'Historical DB Error',
+        workspaceUri: 'file:///d:/p/demo',
+        status: 1,
+        terminationReason: null,
+        waiting: false,
+        lastModifiedMs: 3000,
+        liveUpdateSteps: null,
+        lastGenError: '',
+        fromLiveAgent: false
+      }
+    ]
+  };
+  const hubReduxOnly = {
+    capturedAtMs: 5100,
+    projects: [{ projectId: 'p1', name: 'demo', folderUri: 'file:///d:/p/demo' }],
+    headers: [],
+    resolvedHeaders: [],
+    excludedConversationIds: [],
+    conversations: [
+      {
+        id: 'conv-shared',
+        title: 'Shared Live',
+        workspaceUri: 'file:///d:/p/demo',
+        status: 1,
+        waiting: false,
+        waitingToolName: '',
+        lastModifiedMs: 4000,
+        liveUpdateSteps: null,
+        lastGenError: '',
+        fromLiveAgent: false
+      }
+    ]
+  };
+  const hostScanned = {
+    workspaces: [{ workspaceKey: 'd:/p/demo', workspacePath: 'D:\\p\\demo', displayName: 'demo' }],
+    conversationToWorkspace: { 'conv-side-q': 'd:/p/demo', 'conv-hist-err': 'd:/p/demo' },
+    scannedConversations: [
+      { id: 'conv-side-q', title: 'Side Q', workspaceKey: 'd:/p/demo', status: 1, lastModifiedMs: 3500 },
+      { id: 'conv-hist-err', title: 'Historical DB Error', workspaceKey: 'd:/p/demo', status: 1, lastGenError: '429 rate limit', lastModifiedMs: 3000 }
+    ]
+  };
+
+  for (const order of [[hubWithLive, hubReduxOnly], [hubReduxOnly, hubWithLive]]) {
+    const merged = mergeTelemetryAndDiskState({ telemetryList: order, hostScanned });
+    const convs = merged.nativeConversationsByWorkspace.get('d:/p/demo') || [];
+    // F-005: Excluded side-question MUST NOT be restored from disk fallback
+    assert.equal(convs.some((c) => c.id === 'conv-side-q'), false);
+    // F-004: Both Hub orders preserve active-agent waiting + liveStepInfo
+    const shared = convs.find((c) => c.id === 'conv-shared');
+    assert.equal(shared.waiting, true);
+    assert.equal(shared.fromLiveAgent, true);
+    assert.equal(shared.liveStepInfo.completedSteps, 1);
+    assert.equal(shared.liveStepInfo.totalSteps, 2);
+    // F-006: Historical idle Redux row inherits SQLite lastGenError fallback
+    const hist = convs.find((c) => c.id === 'conv-hist-err');
+    assert.equal(hist.lastGenError, '429 rate limit');
   }
 });

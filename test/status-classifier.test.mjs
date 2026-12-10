@@ -159,6 +159,26 @@ test('stale task and project completed overrides suspend automatically on newer 
   assert.equal(activeCond.effectiveStatus, 'needs_condition');
   assert.equal(activeCond.conditionNote, '缺测试账号');
 
+  // F-008: Migrated / manual in_progress override renders distinct ◐ badge (never blank) and preserves non-live distinction
+  const manualInProgress = classifyTask({
+    conversationId: 'c-ov-ip',
+    nativeSummary: { status: 1, lastModifiedMs: 1000 },
+    stepInfo: { scanStatus: 'confirmed_none', completedSteps: 0, skippedSteps: 0, totalSteps: 0, remainingSteps: 0 },
+    taskOverride: { status: 'in_progress', completedSteps: 2, totalSteps: 5, setAtMs: 1500 }
+  });
+  assert.equal(manualInProgress.effectiveStatus, 'in_progress');
+  assert.equal(manualInProgress.isLive, false);
+  assert.equal(formatTaskBadge(manualInProgress).text, '◐ 2/5');
+  assert.equal(formatTaskBadge(manualInProgress).tone, 'primary');
+  const aggIp = aggregateProject({
+    workspaceKey: 'd:/p/ip',
+    workspacePath: 'd:\\p\\ip',
+    displayName: 'ip',
+    tasks: [manualInProgress]
+  });
+  assert.equal(aggIp.headlineStatus, 'in_progress');
+  assert.equal(formatProjectBadge(aggIp).text, '◐ 完0 差1 · 2/5');
+
   // Project-level completed override set at t=1000 suspends when child has newer lastModifiedMs=3000 or is crashed/running
   const agg = aggregateProject({
     workspaceKey: 'd:/p/demo',

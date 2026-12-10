@@ -127,7 +127,7 @@
 - **全函数分类（覆盖 7 态 + `unknown`，永不把未知会话错算成已完成）**：
   对每条未归档顶层会话（过滤子智能体、`isSideQuestion`、`autoCommit`）：
   1. 实时态：`waiting === true` -> `needs_condition`（自动带待审批工具名）；`status ∈ {2, 4}` 或 `notFullyIdle`/`hasRunningSubagents` -> `running`；
-  2. 会话级手动覆写（非运行态且未被更新的会话活动 `lastModifiedMs > override.setAtMs` 推翻；`completed` 覆写一旦有新活动自动解除）；
+  2. 会话级手动覆写（非运行态且未被更新的会话活动 `lastModifiedMs > override.setAtMs` 或原生崩溃推翻；`completed` 覆写一旦有新活动或崩溃自动解除；手工/V1 迁移的 `in_progress` 覆写展示为 `◐ k/N` / `◐ 进行中`，与宿主实时运行态 `●` 明确区分）；
   3. 非运行态自动判定：
      - `terminationReason ∈ {1, 3, 6, 11}` 或存在 `failed` 步骤或尾部有未恢复 `ERROR_MESSAGE` -> **`crashed`（`✕ 异常`）**；
      - `terminationReason === 2` 或空闲但原生步骤存在未完成项（`completedSteps + skippedSteps < totalSteps`）-> **`interrupted`（`⏸ k/N 剩M`）**；

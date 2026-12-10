@@ -259,10 +259,16 @@ export const PAGE_WORLD_OBSERVER_EXPRESSION = `(() => {
     }
 
     const conversations = [];
+    const excludedConversationIds = [];
+    const seenConvIds = new Set();
     const summaries = storeState?.trajectorySummaries?.summaries;
     if (summaries && typeof summaries === 'object') {
       for (const [cid, summary] of Object.entries(summaries)) {
-        if (isChildOrInternalSummary(cid, summary)) continue;
+        if (isChildOrInternalSummary(cid, summary)) {
+          excludedConversationIds.push(String(cid));
+          continue;
+        }
+        seenConvIds.add(cid);
         const meta = summary.trajectoryMetadata || {};
         const pid = String(meta.projectId || summary.projectId || '').trim();
         const wsUri = extractWorkspaceUriFromSummary(summary) || (pid ? (projectUriById[pid] || '') : '');
@@ -288,9 +294,38 @@ export const PAGE_WORLD_OBSERVER_EXPRESSION = `(() => {
           stepCount: Number(summary.stepCount || 0),
           lastModifiedMs: Number.isFinite(modMs) && modMs > 0 ? modMs : 0,
           liveUpdateSteps: liveHit?.liveUpdateSteps || null,
-          lastGenError: liveHit?.errorText || ''
+          lastGenError: liveHit?.errorText || '',
+          fromLiveAgent: Boolean(liveHit)
         });
       }
+    }
+
+    // Emit active-agent conversation independently when Redux store is unavailable or summary not yet populated
+    if (
+      liveAgent
+      && liveAgent.conversationId
+      && !seenConvIds.has(liveAgent.conversationId)
+      && !excludedConversationIds.includes(liveAgent.conversationId)
+      && !/autocommit/i.test(liveAgent.conversationId)
+    ) {
+      conversations.push({
+        id: liveAgent.conversationId,
+        title: liveAgent.conversationId,
+        projectId: '',
+        workspaceUri: '',
+        status: liveAgent.status,
+        terminationReason: liveAgent.terminationReason,
+        waiting: Boolean(liveAgent.waiting),
+        waitingToolName: liveAgent.waitingToolName || '',
+        notFullyIdle: false,
+        hasRunningSubagents: false,
+        archived: false,
+        stepCount: 0,
+        lastModifiedMs: 0,
+        liveUpdateSteps: liveAgent.liveUpdateSteps || null,
+        lastGenError: liveAgent.errorText || '',
+        fromLiveAgent: true
+      });
     }
 
     const sidebar = document.querySelector('[role="navigation"][aria-label="Sidebar"], [role="navigation"][data-agy-original-aria-label="Sidebar"]') || document;
@@ -322,6 +357,7 @@ export const PAGE_WORLD_OBSERVER_EXPRESSION = `(() => {
       capturedAtMs: Date.now(),
       projects,
       conversations,
+      excludedConversationIds,
       headers,
       capabilities: {
         hasStore: Boolean(s),
@@ -341,6 +377,7 @@ export const PAGE_WORLD_OBSERVER_EXPRESSION = `(() => {
     const sig = JSON.stringify({
       projects: snap.projects.map((p) => [p.projectId, p.name, p.folderUri]),
       headers: snap.headers.map((h) => [h.hid, h.projectId, h.folderUri, h.childConversationIds]),
+      excludedConversationIds: snap.excludedConversationIds,
       conversations: snap.conversations.map((c) => [
         c.id,
         c.title,
@@ -356,6 +393,7 @@ export const PAGE_WORLD_OBSERVER_EXPRESSION = `(() => {
         c.stepCount,
         c.lastModifiedMs,
         c.lastGenError,
+        c.fromLiveAgent,
         Array.isArray(c.liveUpdateSteps)
           ? c.liveUpdateSteps.map((st) => [String(st?.status || ''), String(st?.title || st?.label || '')])
           : null
@@ -498,8 +536,15 @@ function validateAndProjectTelemetry(msg) {
 
   if (msg.projects !== undefined && !Array.isArray(msg.projects)) return null;
   if (msg.conversations !== undefined && !Array.isArray(msg.conversations)) return null;
+  if (msg.excludedConversationIds !== undefined && !Array.isArray(msg.excludedConversationIds)) return null;
   if (msg.headers !== undefined && !Array.isArray(msg.headers)) return null;
   if (msg.capabilities !== undefined && !isPlainObject(msg.capabilities)) return null;
+
+  const excludedConversationIds = [];
+  for (const cid of msg.excludedConversationIds || []) {
+    if (typeof cid !== 'string') return null;
+    if (cid.trim()) excludedConversationIds.push(cid.trim().slice(0, 200));
+  }
 
   const projects = [];
   for (const p of msg.projects || []) {
@@ -560,7 +605,8 @@ function validateAndProjectTelemetry(msg) {
       stepCount: Number.isFinite(Number(c.stepCount)) ? Number(c.stepCount) : 0,
       lastModifiedMs: Number.isFinite(Number(c.lastModifiedMs)) && Number(c.lastModifiedMs) >= 0 ? Number(c.lastModifiedMs) : 0,
       liveUpdateSteps,
-      lastGenError: typeof c.lastGenError === 'string' ? c.lastGenError.slice(0, 300) : ''
+      lastGenError: typeof c.lastGenError === 'string' ? c.lastGenError.slice(0, 300) : '',
+      fromLiveAgent: Boolean(c.fromLiveAgent)
     });
   }
 
@@ -578,6 +624,7 @@ function validateAndProjectTelemetry(msg) {
   return {
     projects,
     conversations,
+    excludedConversationIds,
     headers,
     capabilities,
     capturedAtMs: Number.isFinite(msg.capturedAtMs) ? msg.capturedAtMs : Date.now()
@@ -831,6 +878,7 @@ export function createCdpController({
   const attached = new Map();
   let pollTimer = null;
   let heartbeatTimer = null;
+  let pollInFlight = null;
   let stopped = false;
   let status = { connected: false, targets: 0, reason: 'initializing', capabilities: null };
 
@@ -840,9 +888,10 @@ export function createCdpController({
     if (changed) onStatusChange?.(status);
   }
 
-  async function detachTarget(targetId, sendCleanup = true) {
+  async function detachTarget(targetId, sendCleanup = true, expectedEntry = null) {
     const entry = attached.get(targetId);
     if (!entry) return;
+    if (expectedEntry && entry !== expectedEntry) return;
     attached.delete(targetId);
     onTargetDisconnected?.(targetId);
     if (attached.size === 0 && status.connected) {
@@ -863,7 +912,7 @@ export function createCdpController({
   }
 
   async function pushToTarget(entry, fullSnap) {
-    if (!entry || !fullSnap) return;
+    if (!entry || !fullSnap || attached.get(entry.targetId) !== entry) return;
     const projByKey = new Map((fullSnap.projects || []).map((p) => [p.workspaceKey, p]));
     const headersByHid = {};
     for (const [hid, meta] of entry.headerMap.entries()) {
@@ -882,7 +931,7 @@ export function createCdpController({
         expression: `globalThis.__ptmodSpApplySnapshot?.(${JSON.stringify(payload)})`
       });
     } catch {
-      await detachTarget(entry.targetId, false);
+      await detachTarget(entry.targetId, false, entry);
     }
   }
 
@@ -975,12 +1024,13 @@ export function createCdpController({
           });
         }
       } else if (msg.method === 'Page.frameNavigated' && msg.params?.frame?.id === frameId) {
-        void detachTarget(target.id, false);
+        void detachTarget(target.id, false, entry);
       }
     });
 
     client.ws.addEventListener('close', () => {
-      if (attached.delete(target.id)) {
+      if (attached.get(target.id) === entry) {
+        attached.delete(target.id);
         onTargetDisconnected?.(target.id);
         if (attached.size === 0 && status.connected) {
           setStatus({ connected: false, targets: 0, reason: 'disconnected', capabilities: null });
@@ -1009,7 +1059,7 @@ export function createCdpController({
           expression: 'globalThis.__ptmodSpIsoHeartbeat?.()'
         });
       } catch {
-        await detachTarget(entry.targetId, false);
+        await detachTarget(entry.targetId, false, entry);
       }
     }
   }
@@ -1024,58 +1074,64 @@ export function createCdpController({
 
   async function pollOnce(snapshotProvider) {
     if (stopped) return;
-    const portFile = findDevToolsActivePortFile();
-    if (!portFile) {
-      for (const id of [...attached.keys()]) await detachTarget(id, false);
-      setStatus({ connected: false, targets: 0, reason: 'no_devtools_port_file', capabilities: null });
-      return;
-    }
+    if (pollInFlight) return pollInFlight;
+    pollInFlight = (async () => {
+      const portFile = findDevToolsActivePortFile();
+      if (!portFile) {
+        for (const id of [...attached.keys()]) await detachTarget(id, false);
+        setStatus({ connected: false, targets: 0, reason: 'no_devtools_port_file', capabilities: null });
+        return;
+      }
 
-    let port = 0;
-    try {
-      port = Number(fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0]);
-    } catch {
-      setStatus({ connected: false, targets: 0, reason: 'port_file_unreadable', capabilities: null });
-      return;
-    }
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      setStatus({ connected: false, targets: 0, reason: 'invalid_cdp_port', capabilities: null });
-      return;
-    }
-
-    let hubs;
-    try {
-      hubs = await discoverHubTargets(port, { host: '127.0.0.1', timeoutMs: 3000 });
-    } catch {
-      for (const id of [...attached.keys()]) await detachTarget(id, false);
-      setStatus({ connected: false, targets: 0, reason: 'cdp_unreachable', capabilities: null });
-      return;
-    }
-
-    const hubIds = new Set(hubs.map((t) => t.id));
-    for (const id of [...attached.keys()]) {
-      if (!hubIds.has(id)) await detachTarget(id, true);
-    }
-
-    for (const target of hubs) {
-      const cur = attached.get(target.id);
-      if (cur && cur.wsUrl === target.webSocketDebuggerUrl) continue;
-      if (cur) await detachTarget(target.id, true);
+      let port = 0;
       try {
-        await attachTarget(target, snapshotProvider, port, '127.0.0.1');
-      } catch {}
-    }
+        port = Number(fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0]);
+      } catch {
+        setStatus({ connected: false, targets: 0, reason: 'port_file_unreadable', capabilities: null });
+        return;
+      }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        setStatus({ connected: false, targets: 0, reason: 'invalid_cdp_port', capabilities: null });
+        return;
+      }
 
-    const firstCaps = [...attached.values()].find((e) => e.capabilities)?.capabilities || null;
-    setStatus({
-      connected: attached.size > 0,
-      targets: attached.size,
-      reason: attached.size > 0 ? 'connected' : 'no_hub_targets',
-      capabilities: firstCaps
+      let hubs;
+      try {
+        hubs = await discoverHubTargets(port, { host: '127.0.0.1', timeoutMs: 3000 });
+      } catch {
+        for (const id of [...attached.keys()]) await detachTarget(id, false);
+        setStatus({ connected: false, targets: 0, reason: 'cdp_unreachable', capabilities: null });
+        return;
+      }
+
+      const hubIds = new Set(hubs.map((t) => t.id));
+      for (const id of [...attached.keys()]) {
+        if (!hubIds.has(id)) await detachTarget(id, true);
+      }
+
+      for (const target of hubs) {
+        const cur = attached.get(target.id);
+        if (cur && cur.wsUrl === target.webSocketDebuggerUrl) continue;
+        if (cur) await detachTarget(target.id, true, cur);
+        try {
+          await attachTarget(target, snapshotProvider, port, '127.0.0.1');
+        } catch {}
+      }
+
+      const firstCaps = [...attached.values()].find((e) => e.capabilities)?.capabilities || null;
+      setStatus({
+        connected: attached.size > 0,
+        targets: attached.size,
+        reason: attached.size > 0 ? 'connected' : 'no_hub_targets',
+        capabilities: firstCaps
+      });
+      try {
+        await pushNow(snapshotProvider);
+      } catch { /* transient snapshot errors retry on next poll */ }
+    })().finally(() => {
+      pollInFlight = null;
     });
-    try {
-      await pushNow(snapshotProvider);
-    } catch { /* transient snapshot errors retry on next poll */ }
+    return pollInFlight;
   }
 
   return {

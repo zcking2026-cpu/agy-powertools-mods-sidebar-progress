@@ -128,7 +128,7 @@ function renderAuxClientScript() {
               currentCompletedSteps: t.completedSteps || 0
             })
           }, '✕ 异常'),
-          (t.overrideActive || t.taskOverride)
+          (t.hasManualOverride || t.overrideSuspended)
             ? el('button', {
                 onClick: () => sendAction({ type: 'clear_task_override', workspacePath: proj.workspacePath, conversationId: cid })
               }, '恢复自动')

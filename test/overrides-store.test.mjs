@@ -177,6 +177,55 @@ test('readOverrides migrates legacy V1 state.json once without deleting state.js
   }
 });
 
+test('transient read failure on legacy state.json defers first V2 write and migrates cleanly once readable (F-001)', () => {
+  const dir = mkTempDir('ptmod-v1-ebusy-');
+  try {
+    const v1Path = path.join(dir, 'state.json');
+    fs.writeFileSync(v1Path, JSON.stringify({
+      schemaVersion: 1,
+      projects: {
+        'd:/project/keep': {
+          workspacePath: 'd:\\Project\\keep',
+          ignored: true,
+          tasks: { 'c-legacy': { conversationId: 'c-legacy', archived: true } }
+        }
+      }
+    }), 'utf8');
+
+    let failLegacy = true;
+    const readFileSyncImpl = (p, enc) => {
+      if (failLegacy && String(p).endsWith('state.json')) {
+        const err = new Error('locked');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return fs.readFileSync(p, enc);
+    };
+
+    assert.throws(() => {
+      updateOverrides((st) => {
+        st.archivedTasks['c-new'] = true;
+        return { ok: true };
+      }, { dataDir: dir, retryDelaysMs: [1, 1], readFileSyncImpl });
+    }, (err) => err?.code === 'TRANSIENT_IO_ERROR');
+
+    // First V2 write MUST have been deferred — overrides.json does not exist yet
+    assert.equal(fs.existsSync(path.join(dir, 'overrides.json')), false);
+
+    // Once legacy file is readable, next update migrates V1 data AND persists the new edit
+    failLegacy = false;
+    const ok = updateOverrides((st) => {
+      st.archivedTasks['c-new'] = true;
+      return { ok: true };
+    }, { dataDir: dir, retryDelaysMs: [1, 1], readFileSyncImpl });
+    assert.equal(ok.state.ignoredWorkspaces['d:/project/keep'], true);
+    assert.equal(ok.state.archivedTasks['c-legacy'], true);
+    assert.equal(ok.state.archivedTasks['c-new'], true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('dead-lock two-contender reclaim, transient I/O retry, and corrupt .bak recovery', () => {
   const dir = mkTempDir();
   try {

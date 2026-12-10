@@ -8,8 +8,6 @@ import {
 
 const STATUS_MAP = Object.freeze({
   done: 'done',
-  complete: 'done',
-  completed: 'done',
   in_progress: 'in_progress',
   running: 'in_progress',
   pending: 'pending',
@@ -131,6 +129,7 @@ function extractUpdateStepsFromEntry(entry) {
       try { raw = JSON.parse(raw); } catch { continue; }
     }
     if (!Array.isArray(raw) || raw.length === 0) continue;
+    if (normalizeNativeSteps(raw).totalSteps === 0) continue;
     latest = raw;
   }
   return latest;

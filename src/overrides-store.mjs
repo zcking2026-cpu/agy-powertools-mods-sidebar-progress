@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   displayNameFromWorkspacePath,
   getPluginDataDir,
+  isLocalDiskWorkspacePath,
   isValidConversationId,
   normalizeWorkspaceKey
 } from './paths.mjs';
@@ -244,17 +245,21 @@ export function readOverrides(dataDir = getPluginDataDir(), opts = {}) {
     // One-way V1 migration from legacy state.json (read-only on state.json)
     if (opts.skipLegacyMigration !== true) {
       const legacyPath = path.join(dataDir, 'state.json');
-      try {
-        const legacyRaw = readFileWithTransientRetry(legacyPath, opts);
-        if (legacyRaw !== null) {
-          const migrated = migrateLegacyV1State(JSON.parse(legacyRaw), now);
-          if (migrated) {
-            persistMigratedOverrides(dataDir, migrated);
-            appendDiagnostic({ code: 'migrated_v1_state_to_overrides' }, dataDir);
-            return migrated;
-          }
+      // Propagate TRANSIENT_IO_ERROR or other read failures so the first V2 write is deferred instead of skipping migration
+      const legacyRaw = readFileWithTransientRetry(legacyPath, opts);
+      if (legacyRaw !== null) {
+        let migrated = null;
+        try {
+          migrated = migrateLegacyV1State(JSON.parse(legacyRaw), now);
+        } catch {
+          migrated = null;
         }
-      } catch { /* fall back to empty overrides */ }
+        if (migrated) {
+          persistMigratedOverrides(dataDir, migrated);
+          appendDiagnostic({ code: 'migrated_v1_state_to_overrides' }, dataDir);
+          return migrated;
+        }
+      }
     }
     return createEmptyOverrides(now);
   }
@@ -419,7 +424,11 @@ export function updateOverrides(mutator, opts = {}) {
     let tmpPath = '';
     try {
       const beforeSig = statSignature(overridesPath);
-      const state = readOverrides(dataDir, { now });
+      const state = readOverrides(dataDir, {
+        now,
+        ...(opts.readFileSyncImpl ? { readFileSyncImpl: opts.readFileSyncImpl } : {}),
+        ...(opts.retryDelaysMs ? { retryDelaysMs: opts.retryDelaysMs } : {})
+      });
       const result = mutator(state);
       state.updatedAtMs = now();
 
@@ -569,6 +578,10 @@ export function applyOverrideAction(state, action) {
   }
 
   if (type === 'register_workspace') {
+    const driveOpts = action.resolveDriveTypes ? { resolveDriveTypes: action.resolveDriveTypes } : {};
+    if (!isLocalDiskWorkspacePath(wsRaw, driveOpts)) {
+      return { ok: false, code: 'UNSUPPORTED_NETWORK_WORKSPACE', message: `Workspace must be on a local drive: ${wsRaw}` };
+    }
     if (action.validateExists !== false) {
       try {
         if (!fs.statSync(wsRaw).isDirectory()) {

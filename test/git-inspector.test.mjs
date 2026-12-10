@@ -22,7 +22,7 @@ import {
   collectAllWorkspaces
 } from '../src/workspace-inventory.mjs';
 import { createEmptyOverrides, applyOverrideAction } from '../src/overrides-store.mjs';
-import { decodeFileUri, isSafeLocalWorkspacePath, normalizeWorkspaceKey } from '../src/paths.mjs';
+import { decodeFileUri, isLocalDiskWorkspacePath, isSafeLocalWorkspacePath, normalizeWorkspaceKey } from '../src/paths.mjs';
 import { resolveHeaderIdentities } from '../src/cdp-client.mjs';
 
 function makeTempDir(prefix = 'sp-git-') {
@@ -486,4 +486,63 @@ test('Windows network-share / UNC paths are rejected across CDP, inventory, Aux,
     assert.equal(gitRes.probeError, 'unsupported_network_workspace');
   }
   assert.equal(gitInvoked, false);
+
+  // F-002: Windows mapped network drives (Z: = Network) and unclassified drives (Q:) rejected before FS/Git access, while Fixed (C:) passes
+  const mockDriveMap = () => new Map([['C', 'Fixed'], ['Z', 'Network']]);
+  assert.equal(isLocalDiskWorkspacePath('C:\\Projects\\local', { platform: 'win32', resolveDriveTypes: mockDriveMap }), true);
+  assert.equal(isLocalDiskWorkspacePath('Z:\\Mapped\\share', { platform: 'win32', resolveDriveTypes: mockDriveMap }), false);
+  assert.equal(isLocalDiskWorkspacePath('Q:\\Unclassified\\repo', { platform: 'win32', resolveDriveTypes: mockDriveMap }), false);
+
+  const mappedInspector = createGitInspector({
+    resolveDriveTypes: mockDriveMap,
+    execGit: async () => {
+      gitInvoked = true;
+      throw new Error('git must NEVER be invoked for mapped network drive');
+    }
+  });
+  const mappedGitRes = await mappedInspector.inspect('Z:\\Mapped\\share', { force: true });
+  assert.equal(mappedGitRes.probeError, 'unsupported_network_workspace');
+  assert.equal(gitInvoked, false);
+
+  const mappedRegRes = applyOverrideAction(overrides, {
+    type: 'register_workspace',
+    workspacePath: 'Z:\\Mapped\\share',
+    resolveDriveTypes: mockDriveMap
+  });
+  assert.equal(mappedRegRes.ok, false);
+  assert.equal(mappedRegRes.code, 'UNSUPPORTED_NETWORK_WORKSPACE');
+});
+
+test('createHostWorkspaceScanner retries transient DB staging failures on unchanged stamp (F-012)', () => {
+  const tmp = makeTempDir('sp-inv-retry-');
+  try {
+    const wsDir = path.join(tmp, 'retry-ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    const fakeAppData = path.join(tmp, 'antigravity');
+    const convDir = path.join(fakeAppData, 'conversations');
+    fs.mkdirSync(convDir, { recursive: true });
+    fs.writeFileSync(path.join(convDir, 'conv-retry-1.db'), Buffer.from('placeholder'), 'utf8');
+
+    let failFirst = true;
+    const scanner = createHostWorkspaceScanner(fakeAppData, {
+      readDbMetadata: () => {
+        if (failFirst) return { ok: false, skippedReason: 'sqlite_read_error' };
+        return { ok: true, workspacePath: wsDir, hasSteps: true, lastGenError: '', updatedAtMs: Date.now() };
+      }
+    });
+
+    const p1 = scanner.scanPass();
+    assert.equal(p1.workspaces.length, 0);
+    assert.equal(p1.scanCoverage.complete, false);
+    assert.equal(p1.scanCoverage.failedDbCount, 1);
+
+    // Without changing file mtime or size, clearing transient failure lets Pass 2 retry and succeed
+    failFirst = false;
+    const p2 = scanner.scanPass();
+    assert.equal(p2.workspaces.length, 1);
+    assert.equal(p2.scanCoverage.complete, true);
+    assert.equal(p2.scanCoverage.failedDbCount, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

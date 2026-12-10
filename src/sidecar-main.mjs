@@ -17,6 +17,7 @@ import {
 import { createStepReader, normalizeNativeSteps } from './step-reader.mjs';
 import { createGitInspector } from './git-inspector.mjs';
 import { collectAllWorkspaces, createHostWorkspaceScanner } from './workspace-inventory.mjs';
+import { TERMINATION_COMPLETE_REASONS } from './status-classifier.mjs';
 import { buildSharedSnapshot } from './view-model.mjs';
 import { startAuxPaneServer } from './aux-pane-server.mjs';
 import { createCdpController } from './cdp-client.mjs';
@@ -33,6 +34,213 @@ function buildLiveStepInfo(liveUpdateSteps, updatedAtMs) {
     staleSteps: false,
     updatedAtMs: updatedAtMs || Date.now(),
     lastTranscriptMs: updatedAtMs || Date.now()
+  };
+}
+
+function mergeConversationRecords(existing, candidate) {
+  if (!existing) return candidate;
+
+  // Choose summary metadata by freshest timestamp independently of active-agent provenance
+  const candNewerSummary = (candidate.lastModifiedMs || 0) >= (existing.lastModifiedMs || 0);
+  const summarySrc = candNewerSummary ? candidate : existing;
+  const fallbackSrc = candNewerSummary ? existing : candidate;
+
+  // Active-agent provenance (`fromLiveAgent: true`) takes precedence for live execution fields over Redux-only duplicates
+  let liveSrc;
+  if (existing.fromLiveAgent && !candidate.fromLiveAgent) {
+    liveSrc = existing;
+  } else if (candidate.fromLiveAgent && !existing.fromLiveAgent) {
+    liveSrc = candidate;
+  } else if ((candidate.lastModifiedMs || 0) > (existing.lastModifiedMs || 0)) {
+    liveSrc = candidate;
+  } else if ((existing.lastModifiedMs || 0) > (candidate.lastModifiedMs || 0)) {
+    liveSrc = existing;
+  } else {
+    liveSrc = (candidate.liveStepInfo && !existing.liveStepInfo) || (candidate.waiting && !existing.waiting)
+      ? candidate
+      : existing;
+  }
+
+  return {
+    ...summarySrc,
+    title: (summarySrc.title && summarySrc.title !== summarySrc.id) ? summarySrc.title : (fallbackSrc.title || summarySrc.id),
+    projectId: summarySrc.projectId || fallbackSrc.projectId || '',
+    workspaceUri: summarySrc.workspaceUri || fallbackSrc.workspaceUri || '',
+    workspaceKey: summarySrc.workspaceKey || fallbackSrc.workspaceKey || '',
+    status: liveSrc.status,
+    terminationReason: liveSrc.terminationReason ?? fallbackSrc.terminationReason ?? null,
+    waiting: Boolean(liveSrc.waiting),
+    waitingToolName: liveSrc.waitingToolName || '',
+    notFullyIdle: Boolean(liveSrc.notFullyIdle),
+    hasRunningSubagents: Boolean(liveSrc.hasRunningSubagents),
+    liveUpdateSteps: liveSrc.liveUpdateSteps || null,
+    ...(liveSrc.liveStepInfo ? { liveStepInfo: liveSrc.liveStepInfo } : {}),
+    lastGenError: liveSrc.lastGenError || '',
+    fromLiveAgent: Boolean(existing.fromLiveAgent || candidate.fromLiveAgent)
+  };
+}
+
+export function mergeTelemetryAndDiskState({
+  telemetryList = [],
+  hostScanned = { workspaces: [], conversationToWorkspace: {}, scannedConversations: [] },
+  stepReader = null,
+  overrides = {},
+  onScheduleDeepScan = null
+} = {}) {
+  const cdpDiscovered = [];
+  const convToWorkspace = { ...(hostScanned.conversationToWorkspace || {}) };
+  const mergedConvsById = new Map();
+  const excludedIds = new Set();
+
+  const diskConvById = new Map();
+  for (const dc of hostScanned.scannedConversations || []) {
+    if (dc?.id) diskConvById.set(String(dc.id), dc);
+  }
+
+  // First pass: collect projects, resolved headers, header child mappings, and excluded child/internal IDs
+  for (const tele of telemetryList) {
+    for (const exId of tele.excludedConversationIds || []) {
+      if (typeof exId === 'string' && exId) excludedIds.add(exId);
+    }
+    const headerByHid = new Map();
+    for (const hdr of tele.resolvedHeaders || []) {
+      if (hdr?.workspaceKey && hdr?.workspacePath) {
+        headerByHid.set(hdr.hid, hdr);
+        cdpDiscovered.push({
+          workspaceKey: hdr.workspaceKey,
+          workspacePath: hdr.workspacePath,
+          displayName: hdr.displayName || displayNameFromWorkspacePath(hdr.workspacePath) || hdr.workspaceKey
+        });
+      }
+    }
+    for (const rawHdr of tele.headers || []) {
+      const resolved = headerByHid.get(rawHdr?.hid);
+      if (resolved?.workspaceKey && Array.isArray(rawHdr.childConversationIds)) {
+        for (const childId of rawHdr.childConversationIds) {
+          if (childId && !convToWorkspace[childId]) {
+            convToWorkspace[childId] = resolved.workspaceKey;
+          }
+        }
+      }
+    }
+    for (const proj of tele.projects || []) {
+      if (!proj?.folderUri) continue;
+      const decoded = decodeFileUri(proj.folderUri);
+      const key = normalizeWorkspaceKey(decoded);
+      if (key) {
+        cdpDiscovered.push({
+          workspaceKey: key,
+          workspacePath: decoded,
+          displayName: proj.name || displayNameFromWorkspacePath(decoded) || key
+        });
+      }
+    }
+  }
+
+  // Second pass: collect & merge CDP telemetry conversations (preserving active-agent provenance)
+  for (const tele of telemetryList) {
+    for (const conv of tele.conversations || []) {
+      const cid = String(conv?.id || '').trim();
+      if (!cid || excludedIds.has(cid) || /autocommit/i.test(cid)) continue;
+      let wsKey = '';
+      if (conv.workspaceUri) {
+        const decoded = decodeFileUri(conv.workspaceUri);
+        wsKey = normalizeWorkspaceKey(decoded);
+        if (wsKey) {
+          cdpDiscovered.push({
+            workspaceKey: wsKey,
+            workspacePath: decoded,
+            displayName: displayNameFromWorkspacePath(decoded) || wsKey
+          });
+        }
+      }
+      if (!wsKey) wsKey = convToWorkspace[cid] || '';
+      if (!wsKey) continue;
+      convToWorkspace[cid] = wsKey;
+
+      const liveStepInfo = buildLiveStepInfo(conv.liveUpdateSteps, conv.lastModifiedMs || tele.capturedAtMs);
+      const candidate = {
+        ...conv,
+        workspaceKey: wsKey,
+        ...(liveStepInfo ? { liveStepInfo } : {})
+      };
+      mergedConvsById.set(cid, mergeConversationRecords(mergedConvsById.get(cid), candidate));
+    }
+  }
+
+  // 2. Supplement with zero-write local host DB conversations (respecting excludedIds)
+  for (const conv of hostScanned.scannedConversations || []) {
+    const cid = String(conv?.id || '').trim();
+    if (!cid || excludedIds.has(cid) || /autocommit/i.test(cid) || mergedConvsById.has(cid)) continue;
+    const wsKey = conv.workspaceKey || convToWorkspace[cid] || '';
+    if (!wsKey) continue;
+    mergedConvsById.set(cid, { ...conv, workspaceKey: wsKey });
+  }
+
+  // 3. Supplement annotation-only conversations that have brain/<cid> artifacts (respecting excludedIds)
+  if (stepReader) {
+    for (const [cid, wsKey] of Object.entries(hostScanned.conversationToWorkspace || {})) {
+      if (!cid || !wsKey || excludedIds.has(cid) || /autocommit/i.test(cid) || mergedConvsById.has(cid)) continue;
+      const probe = stepReader.readConversationSteps(cid);
+      if (probe.scanStatus !== 'missing') {
+        mergedConvsById.set(cid, {
+          id: cid,
+          title: cid,
+          workspaceKey: wsKey,
+          status: 1,
+          hasHistory: true,
+          lastModifiedMs: probe.lastTranscriptMs || probe.updatedAtMs || 0
+        });
+      }
+    }
+  }
+
+  const discoveredWorkspaces = collectAllWorkspaces({ overrides, cdpDiscovered, hostScanned });
+  const nativeConversationsByWorkspace = new Map();
+  const stepInfoByConversationId = new Map();
+
+  for (const conv of mergedConvsById.values()) {
+    let stepRes = null;
+    if (!conv.liveStepInfo && stepReader) {
+      stepRes = stepReader.readConversationSteps(conv.id);
+      stepInfoByConversationId.set(conv.id, stepRes);
+      if (stepRes.scanStatus === 'budget_exhausted' && !stepRes.deepAttempted && typeof onScheduleDeepScan === 'function') {
+        onScheduleDeepScan(conv.id);
+      }
+    }
+
+    // F-006: Merge eligible SQLite generation error into matching historical (non-live) Redux rows
+    const isLiveNow = Boolean(
+      conv.fromLiveAgent
+      || conv.waiting
+      || conv.notFullyIdle
+      || conv.hasRunningSubagents
+      || conv.status === 2
+      || conv.status === 3
+      || conv.status === 4
+    );
+    if (!isLiveNow && !conv.lastGenError && !TERMINATION_COMPLETE_REASONS.has(conv.terminationReason)) {
+      const diskConv = diskConvById.get(conv.id);
+      if (diskConv?.lastGenError) {
+        const newerSuccess = Boolean(
+          stepRes?.hasCompletionEvidence && (stepRes.lastTranscriptMs || 0) > (diskConv.lastModifiedMs || 0)
+        );
+        if (!newerSuccess) {
+          conv.lastGenError = diskConv.lastGenError;
+        }
+      }
+    }
+
+    const list = nativeConversationsByWorkspace.get(conv.workspaceKey) || [];
+    list.push(conv);
+    nativeConversationsByWorkspace.set(conv.workspaceKey, list);
+  }
+
+  return {
+    discoveredWorkspaces,
+    nativeConversationsByWorkspace,
+    stepInfoByConversationId,
+    convToWorkspace
   };
 }
 
@@ -66,116 +274,19 @@ export async function startSidecar(opts = {}) {
   }
 
   function buildAggregatedState(overrides) {
-    const cdpDiscovered = [];
-    const convToWorkspace = { ...(hostScanned.conversationToWorkspace || {}) };
-    const mergedConvsById = new Map();
-
-    // 1. Collect authoritative live CDP telemetry from all attached Hub targets
-    for (const tele of telemetryByTarget.values()) {
-      for (const proj of tele.projects || []) {
-        if (!proj?.folderUri) continue;
-        const decoded = decodeFileUri(proj.folderUri);
-        const key = normalizeWorkspaceKey(decoded);
-        if (key) {
-          cdpDiscovered.push({
-            workspaceKey: key,
-            workspacePath: decoded,
-            displayName: proj.name || displayNameFromWorkspacePath(decoded) || key
-          });
-        }
-      }
-      for (const hdr of tele.resolvedHeaders || []) {
-        if (hdr?.workspaceKey && hdr?.workspacePath) {
-          cdpDiscovered.push({
-            workspaceKey: hdr.workspaceKey,
-            workspacePath: hdr.workspacePath,
-            displayName: hdr.displayName || displayNameFromWorkspacePath(hdr.workspacePath) || hdr.workspaceKey
-          });
-        }
-      }
-      for (const conv of tele.conversations || []) {
-        const cid = String(conv?.id || '').trim();
-        if (!cid) continue;
-        let wsKey = '';
-        if (conv.workspaceUri) {
-          const decoded = decodeFileUri(conv.workspaceUri);
-          wsKey = normalizeWorkspaceKey(decoded);
-          if (wsKey) {
-            cdpDiscovered.push({
-              workspaceKey: wsKey,
-              workspacePath: decoded,
-              displayName: displayNameFromWorkspacePath(decoded) || wsKey
+    return mergeTelemetryAndDiskState({
+      telemetryList: [...telemetryByTarget.values()],
+      hostScanned,
+      stepReader,
+      overrides,
+      onScheduleDeepScan: stopped
+        ? null
+        : (cid) => {
+            stepReader.scheduleDeepScan(cid, () => {
+              void safePushNow('deep_scan');
             });
           }
-        }
-        if (!wsKey) wsKey = convToWorkspace[cid] || '';
-        if (!wsKey) continue;
-        convToWorkspace[cid] = wsKey;
-
-        const existing = mergedConvsById.get(cid);
-        const liveStepInfo = buildLiveStepInfo(conv.liveUpdateSteps, conv.lastModifiedMs || tele.capturedAtMs);
-        const candidate = {
-          ...conv,
-          workspaceKey: wsKey,
-          ...(liveStepInfo ? { liveStepInfo } : {})
-        };
-        if (!existing || (candidate.lastModifiedMs || 0) >= (existing.lastModifiedMs || 0) || (liveStepInfo && !existing.liveStepInfo)) {
-          mergedConvsById.set(cid, candidate);
-        }
-      }
-    }
-
-    // 2. Supplement with zero-write local host DB conversations when absent from live CDP telemetry
-    for (const conv of hostScanned.scannedConversations || []) {
-      const cid = String(conv?.id || '').trim();
-      if (!cid || mergedConvsById.has(cid)) continue;
-      const wsKey = conv.workspaceKey || convToWorkspace[cid] || '';
-      if (!wsKey) continue;
-      mergedConvsById.set(cid, { ...conv, workspaceKey: wsKey });
-    }
-
-    // 3. Supplement annotation-only conversations that actually have brain/<cid> transcript/task.md
-    for (const [cid, wsKey] of Object.entries(hostScanned.conversationToWorkspace || {})) {
-      if (!cid || !wsKey || mergedConvsById.has(cid)) continue;
-      const probe = stepReader.readConversationSteps(cid);
-      if (probe.scanStatus !== 'missing') {
-        mergedConvsById.set(cid, {
-          id: cid,
-          title: cid,
-          workspaceKey: wsKey,
-          status: 1,
-          hasHistory: true,
-          lastModifiedMs: probe.lastTranscriptMs || probe.updatedAtMs || 0
-        });
-      }
-    }
-
-    const discoveredWorkspaces = collectAllWorkspaces({ overrides, cdpDiscovered, hostScanned });
-    const nativeConversationsByWorkspace = new Map();
-    const stepInfoByConversationId = new Map();
-
-    for (const conv of mergedConvsById.values()) {
-      const list = nativeConversationsByWorkspace.get(conv.workspaceKey) || [];
-      list.push(conv);
-      nativeConversationsByWorkspace.set(conv.workspaceKey, list);
-
-      if (!conv.liveStepInfo) {
-        const res = stepReader.readConversationSteps(conv.id);
-        stepInfoByConversationId.set(conv.id, res);
-        if (res.scanStatus === 'budget_exhausted' && !res.deepAttempted && !stopped) {
-          stepReader.scheduleDeepScan(conv.id, () => {
-            void safePushNow('deep_scan');
-          });
-        }
-      }
-    }
-
-    return {
-      discoveredWorkspaces,
-      nativeConversationsByWorkspace,
-      stepInfoByConversationId,
-      convToWorkspace
-    };
+    });
   }
 
   function currentSnapshot() {

@@ -6,6 +6,7 @@ const STATUS_META = Object.freeze({
   needs_condition: { icon: '⏳', tone: 'condition', label: '待条件' },
   interrupted: { icon: '⏸', tone: 'warning', label: '中断' },
   running: { icon: '●', tone: 'primary', label: '运行中' },
+  in_progress: { icon: '◐', tone: 'primary', label: '进行中' },
   paused: { icon: '◐', tone: 'muted', label: '已暂停' },
   unknown: { icon: '？', tone: 'muted', label: '待确认' },
   completed: { icon: '✓', tone: 'success', label: '已完成' },
@@ -38,6 +39,8 @@ export function formatTaskBadge(task) {
     text = stepFrac ? `⏸ ${stepFrac} 剩${rem}` : '⏸ 中断';
   } else if (status === 'running') {
     text = stepFrac ? `● ${stepFrac}` : '● 运行中';
+  } else if (status === 'in_progress') {
+    text = stepFrac ? `◐ ${stepFrac}` : '◐ 进行中';
   } else if (status === 'paused') {
     text = stepFrac ? `◐ ${stepFrac}` : '◐ 暂停';
   } else if (status === 'unknown') {
