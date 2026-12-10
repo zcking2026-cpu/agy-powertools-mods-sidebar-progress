@@ -16,6 +16,7 @@ import {
   createTelemetryRouter,
   discoverHubTargets,
   isValidLoopbackDebuggerUrl,
+  readRendererStamp,
   resolveHeaderIdentities
 } from '../src/cdp-client.mjs';
 import { createSidebarRenderer } from '../src/sidebar-renderer.js';
@@ -571,6 +572,35 @@ test('sidebar-renderer applies color-layered rows, non-destructive SVG icon repl
   const h2GitSvg = h2.querySelector('.ptmod-sp-git-item').querySelector('svg');
   assert.equal(h2GitSvg.getAttribute('opacity'), '0.38');
   assert.ok(h2GitSvg.querySelectorAll('path').length >= 1);
+  // Completed project header renders crisp Lucide check SVG instead of raw Unicode ✓
+  assert.ok(h2.querySelector('.ptmod-sp-meta-item').querySelector('svg'));
+
+  // Dirty & alert Git states: dirty strips raw Unicode '✎' next to dirty-branch SVG; alert uses clean branch SVG + single '!' (no '!!')
+  renderer.applySnapshot({
+    ...baseSnap,
+    headersByHid: {
+      ...baseSnap.headersByHid,
+      h1: {
+        ...baseSnap.headersByHid.h1,
+        git: { state: 'dirty', dirtyCount: 5, badgeText: 'GH ✎5', badgeTone: 'warning', branch: 'main' },
+        compactGit: { visible: true, tone: 'warning', iconKind: 'dirty', text: '✎5' }
+      },
+      h2: {
+        ...baseSnap.headersByHid.h2,
+        git: { state: 'no_upstream', badgeText: '无上游', badgeTone: 'warning', branch: 'main' },
+        compactGit: { visible: true, tone: 'warning', iconKind: 'alert', text: '!' }
+      }
+    }
+  });
+  const dirtyGitItem = h1.querySelector('.ptmod-sp-git-item');
+  assert.equal(dirtyGitItem.textContent.includes('✎'), false);
+  assert.equal(dirtyGitItem.textContent, '5');
+  const alertGitItem = h2.querySelector('.ptmod-sp-git-item');
+  assert.equal(alertGitItem.textContent, '!');
+  assert.equal(alertGitItem.querySelector('svg').querySelectorAll('circle').length, 3);
+  assert.ok(readRendererStamp().includes(':'));
+  // Restore baseSnap for remaining assertions
+  renderer.applySnapshot(baseSnap);
 
   // Borderless compact counters on project headers (no bulky Chinese text capsules inline)
   assert.match(h1.textContent, /2\/3/);

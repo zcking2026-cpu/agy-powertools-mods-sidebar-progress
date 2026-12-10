@@ -844,8 +844,18 @@ function connectCdpSocket(wsUrl) {
   });
 }
 
-function buildIsolatedBootstrapSource(bridgeNonce) {
-  const rendererPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'sidebar-renderer.js');
+const RENDERER_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'sidebar-renderer.js');
+
+export function readRendererStamp(rendererPath = RENDERER_PATH) {
+  try {
+    const st = fs.statSync(rendererPath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return '';
+  }
+}
+
+function buildIsolatedBootstrapSource(bridgeNonce, rendererPath = RENDERER_PATH) {
   const raw = fs.readFileSync(rendererPath, 'utf8').replace(/^export\s+function\s+/gm, 'function ');
   return `(() => {
     ${raw}
@@ -1039,10 +1049,12 @@ export function createCdpController({
     });
 
     // Inject Isolated-World renderer first, then Page-World read-only observer (emits initial snapshot)
+    const initialStamp = readRendererStamp();
     await client.send('Runtime.evaluate', {
       contextId: isolatedContextId,
       expression: buildIsolatedBootstrapSource(bridgeNonce)
     });
+    entry.rendererStamp = initialStamp;
     await client.send('Runtime.evaluate', {
       expression: PAGE_WORLD_OBSERVER_EXPRESSION
     });
@@ -1109,9 +1121,29 @@ export function createCdpController({
         if (!hubIds.has(id)) await detachTarget(id, true);
       }
 
+      const latestRendererStamp = readRendererStamp();
       for (const target of hubs) {
         const cur = attached.get(target.id);
-        if (cur && cur.wsUrl === target.webSocketDebuggerUrl) continue;
+        if (cur && cur.wsUrl === target.webSocketDebuggerUrl) {
+          if (latestRendererStamp && cur.rendererStamp && cur.rendererStamp !== latestRendererStamp) {
+            let source = '';
+            try {
+              source = buildIsolatedBootstrapSource(cur.bridgeNonce);
+            } catch {
+              continue;
+            }
+            try {
+              await cur.client.send('Runtime.evaluate', {
+                contextId: cur.isolatedContextId,
+                expression: source
+              });
+              cur.rendererStamp = latestRendererStamp;
+            } catch {
+              await detachTarget(target.id, false, cur);
+            }
+          }
+          continue;
+        }
         if (cur) await detachTarget(target.id, true, cur);
         try {
           await attachTarget(target, snapshotProvider, port, '127.0.0.1');

@@ -121,7 +121,7 @@ const STYLESHEET = `
 }
 .ptmod-sp-icon-slot{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;vertical-align:middle}
 .ptmod-sp-folder-slot{width:15px;height:15px;color:color-mix(in srgb,var(--sidebar-foreground,var(--foreground,#e5e7eb)) 72%,transparent)}
-.ptmod-sp-task-icon{width:14px;height:14px;margin-left:8px;margin-right:4px;pointer-events:auto}
+.ptmod-sp-task-icon{width:14px;height:14px;margin-left:6px;margin-right:5px;pointer-events:auto}
 .ptmod-sp-icon-prepended{margin-right:5px}
 .ptmod-sp-svg{display:block;flex-shrink:0}
 @keyframes ptmod-sp-spin{to{transform:rotate(360deg)}}
@@ -700,12 +700,8 @@ export function createSidebarRenderer(doc, {
         svgEl('circle', { cx: '11.6', cy: '5.5', r: '2.05', fill: 'currentColor' }),
         svgEl('path', { d: 'M11.6 7.6C11.6 9.8 9.7 10.6 4.4 10.6', stroke: 'currentColor', 'stroke-width': '1.45', 'stroke-linecap': 'round' })
       );
-    } else if (iconKind === 'alert') {
-      shapes.push(
-        svgEl('path', { d: 'M11.6 4V8.5', stroke: 'currentColor', 'stroke-width': '1.6', 'stroke-linecap': 'round' }),
-        svgEl('circle', { cx: '11.6', cy: '11.4', r: '0.95', fill: 'currentColor' })
-      );
     } else {
+      // 'branch' and 'alert' both use clean git-branch geometry so alert displays a single '!' text beside it (never '!!')
       shapes.push(
         svgEl('circle', { cx: '11.6', cy: '5.5', r: '1.5', stroke: 'currentColor', 'stroke-width': '1.45' }),
         svgEl('path', { d: 'M11.6 7C11.6 9.6 9.7 10.6 4.4 10.6', stroke: 'currentColor', 'stroke-width': '1.45', 'stroke-linecap': 'round' })
@@ -719,6 +715,23 @@ export function createSidebarRenderer(doc, {
       fill: 'none',
       'aria-hidden': 'true'
     }, ...shapes);
+  }
+
+  function buildCheckIconSvg() {
+    return svgEl('svg', {
+      className: 'ptmod-sp-svg',
+      width: '12',
+      height: '12',
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      'aria-hidden': 'true'
+    }, svgEl('path', {
+      d: 'M3.2 8.4L6.5 11.6L12.8 4.8',
+      stroke: 'currentColor',
+      'stroke-width': '1.8',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round'
+    }));
   }
 
   function buildMoreDotsSvg() {
@@ -1090,15 +1103,20 @@ export function createSidebarRenderer(doc, {
       };
 
       if (compactProgress.visible && compactProgress.text) {
+        const progressChild = compactProgress.text === '✓' ? buildCheckIconSvg() : compactProgress.text;
         wrap.appendChild(makeTrigger(
           { className: 'ptmod-sp-meta-item', tone: compactProgress.tone, onEnter, onLeave, onClick },
-          compactProgress.text
+          progressChild
         ));
       }
 
       if (compactGit.visible) {
         const gitKids = [buildGitIconSvg(compactGit.iconKind)];
-        if (compactGit.text) gitKids.push(el('span', null, compactGit.text));
+        // Strip raw Unicode pencil dingbat ('✎') so dirty count pairs cleanly with the Lucide dirty-branch SVG
+        const cleanGitText = compactGit.iconKind === 'dirty'
+          ? String(compactGit.text || '').replace(/^✎\s*/, '')
+          : String(compactGit.text || '');
+        if (cleanGitText) gitKids.push(el('span', null, cleanGitText));
         wrap.appendChild(makeTrigger(
           { className: 'ptmod-sp-git-item', tone: compactGit.tone, onEnter, onLeave, onClick },
           ...gitKids
