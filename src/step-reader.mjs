@@ -230,12 +230,14 @@ function emptyResult(conversationId, scanStatus = 'missing') {
 export function createStepReader({
   appDataDir = getAntigravityDataDir(),
   maxCacheEntries = 512,
+  maxDeepCacheEntries = 4096,
   defaultMaxChunks = 8,
   defaultMaxBytes = 512 * 1024,
   deepMaxChunks = 24,
   deepMaxBytes = 2 * 1024 * 1024
 } = {}) {
   const cache = new Map();
+  const deepResults = new Map();
   const deepPending = new Set();
 
   function touchCache(key, entry) {
@@ -244,6 +246,16 @@ export function createStepReader({
     if (cache.size > maxCacheEntries) {
       const oldest = cache.keys().next().value;
       if (oldest !== undefined) cache.delete(oldest);
+    }
+  }
+
+  function touchDeepResult(key, entry) {
+    deepResults.delete(key);
+    deepResults.set(key, entry);
+    const cap = Math.max(maxDeepCacheEntries, maxCacheEntries * 4, 64);
+    if (deepResults.size > cap) {
+      const oldest = deepResults.keys().next().value;
+      if (oldest !== undefined) deepResults.delete(oldest);
     }
   }
 
@@ -264,7 +276,13 @@ export function createStepReader({
       taskMdPath ? fileStamp(taskMdPath) : 'no-md'
     ].join('|');
 
-    const prev = cache.get(conversationId);
+    const prevDeep = deepResults.get(conversationId);
+    if (prevDeep && prevDeep.stamp === stamp) {
+      touchDeepResult(conversationId, prevDeep);
+      return prevDeep.result;
+    }
+
+    const prev = cache.get(conversationId) || prevDeep || null;
     if (prev && prev.stamp === stamp && (!deep || prev.deepDone || prev.result.scanStatus !== 'budget_exhausted')) {
       touchCache(conversationId, prev);
       return prev.result;
@@ -429,7 +447,11 @@ export function createStepReader({
       ? { steps: normalized.steps, source, totalSteps: normalized.totalSteps, updatedAtMs }
       : (prev?.lastKnownGoodSteps || null);
 
-    touchCache(conversationId, { stamp, result, lastKnownGoodSteps, deepDone: deepAttempted });
+    const entry = { stamp, result, lastKnownGoodSteps, deepDone: deepAttempted };
+    touchCache(conversationId, entry);
+    if (deepAttempted) {
+      touchDeepResult(conversationId, entry);
+    }
     return result;
   }
 
@@ -450,6 +472,8 @@ export function createStepReader({
     if (!isValidConversationId(conversationId)) return false;
     const cached = cache.get(conversationId);
     if (!cached || cached.result.scanStatus !== 'budget_exhausted' || cached.deepDone) return false;
+    const prevDeep = deepResults.get(conversationId);
+    if (prevDeep && prevDeep.stamp === cached.stamp) return false;
     const pendingKey = `${conversationId}|${cached.stamp}`;
     if (deepPending.has(pendingKey)) return false;
 
@@ -469,6 +493,7 @@ export function createStepReader({
 
   function clearCache() {
     cache.clear();
+    deepResults.clear();
     deepPending.clear();
   }
 

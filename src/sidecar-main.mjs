@@ -199,13 +199,36 @@ export async function startSidecar(opts = {}) {
 
   async function handleAction(action) {
     if (action?.type === 'refresh_git') {
-      return refreshGit(action.workspacePath || '', true);
+      try {
+        return await refreshGit(action.workspacePath || '', true);
+      } catch (err) {
+        appendDiagnostic({ code: 'refresh_git_action_error', detail: err?.message || String(err) }, dataDir);
+        return { ok: false, code: err?.code || 'GIT_REFRESH_ERROR', message: err?.message || 'Failed to refresh git' };
+      }
     }
-    const { result } = updateOverrides((st) => applyOverrideAction(st, action), { dataDir });
+    let result;
+    try {
+      ({ result } = updateOverrides(
+        (st) => applyOverrideAction(st, action),
+        { ...(opts.updateOverridesOpts || {}), dataDir }
+      ));
+    } catch (err) {
+      appendDiagnostic({
+        code: 'override_action_error',
+        actionType: String(action?.type || ''),
+        errorCode: String(err?.code || ''),
+        detail: err?.message || String(err)
+      }, dataDir);
+      return { ok: false, code: err?.code || 'STORE_ERROR', message: err?.message || 'Failed to update overrides' };
+    }
     if (action?.type === 'register_workspace' && result?.ok) {
-      void refreshGit(action.workspacePath, true);
+      void refreshGit(action.workspacePath, true).catch((err) => {
+        appendDiagnostic({ code: 'register_git_refresh_error', detail: err?.message || String(err) }, dataDir);
+      });
     } else {
-      void cdp.pushNow(currentSnapshot);
+      void cdp.pushNow(currentSnapshot).catch((err) => {
+        appendDiagnostic({ code: 'cdp_push_error', detail: err?.message || String(err) }, dataDir);
+      });
     }
     return result;
   }
@@ -242,15 +265,23 @@ export async function startSidecar(opts = {}) {
         }
       }
       if (hasNewWorkspace) {
-        void refreshGit('', false);
+        void refreshGit('', false).catch((err) => {
+          appendDiagnostic({ code: 'telemetry_git_refresh_error', detail: err?.message || String(err) }, dataDir);
+        });
       }
     },
     onTargetDisconnected: (targetId) => {
       telemetryByTarget.delete(targetId);
-      if (!stopped) void cdp.pushNow(currentSnapshot);
+      if (!stopped) {
+        void cdp.pushNow(currentSnapshot).catch((err) => {
+          appendDiagnostic({ code: 'cdp_disconnect_push_error', detail: err?.message || String(err) }, dataDir);
+        });
+      }
     },
     onAction: (action) => {
-      void handleAction(action);
+      void handleAction(action).catch((err) => {
+        appendDiagnostic({ code: 'cdp_action_unhandled_error', detail: err?.message || String(err) }, dataDir);
+      });
     }
   });
 
@@ -318,6 +349,7 @@ export async function startSidecar(opts = {}) {
     auxServer,
     cdp,
     getSnapshot: currentSnapshot,
+    handleAction,
     async stop() {
       stopped = true;
       if (watcher) {

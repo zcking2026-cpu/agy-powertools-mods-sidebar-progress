@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -653,6 +654,22 @@ test('Aux Pane server enforces constant-time token auth and supports no-CDP work
     // Aux HTML & client script omit Stop-hook checkbox
     const clientJs = await (await fetch(`${srv.url}/aux-client.js`)).text();
     assert.equal(clientJs.includes('enforceStopCheckpoint'), false);
+
+    // F-015: Malformed request target returns HTTP 400 without crashing the server, and subsequent authenticated snapshot succeeds
+    const rawResp = await new Promise((resolve, reject) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port: srv.port }, () => {
+        sock.write('GET http://[invalid HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n');
+      });
+      let data = '';
+      sock.setEncoding('utf8');
+      sock.on('data', (chunk) => { data += chunk; });
+      sock.on('end', () => resolve(data));
+      sock.on('error', reject);
+    });
+    assert.match(rawResp, /^HTTP\/1\.1 400 /);
+
+    const snapAfterMalformed = await fetch(`${srv.url}/api/snapshot`, { headers: { 'x-sidecar-token': token } });
+    assert.equal(snapAfterMalformed.status, 200);
   } finally {
     await srv.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -700,7 +717,8 @@ test('startSidecar V2 integrates host inventory, update_steps reader, overrides,
     auxToken: token,
     enableCdp: false,
     diskScanIntervalMs: 60_000,
-    gitRefreshIntervalMs: 60_000
+    gitRefreshIntervalMs: 60_000,
+    updateOverridesOpts: { lockTimeoutMs: 60 }
   });
 
   try {
@@ -710,6 +728,29 @@ test('startSidecar V2 integrates host inventory, update_steps reader, overrides,
     assert.equal(snap.projects[0].remainingTaskCount, 1);
     assert.equal(snap.projects[0].progressBadge.text, '⏸ 完0 差1 · 2/3');
     assert.equal(snap.tasksByConversationId[cid].badge.text, '⏸ 2/3 剩1');
+
+    // F-016: Failed override write (LOCK_BUSY) must NOT crash Sidecar, logs diagnostic, preserves existing state, and allows later action
+    const okFirst = await runtime.handleAction({ type: 'set_task_archived', conversationId: 'conv-keep-safe', archived: true });
+    assert.equal(okFirst.ok, true);
+
+    const lockPath = path.join(dataDir, 'overrides.lock');
+    fs.writeFileSync(lockPath, JSON.stringify({ ownerToken: 'held', pid: process.pid, createdAtMs: Date.now() }), 'utf8');
+    const failedRes = await runtime.handleAction({ type: 'set_task_archived', conversationId: 'conv-blocked', archived: true });
+    assert.equal(failedRes.ok, false);
+    assert.equal(failedRes.code, 'LOCK_BUSY');
+    assert.equal(fs.existsSync(path.join(dataDir, 'diagnostics.jsonl')), true);
+    const diagRaw = fs.readFileSync(path.join(dataDir, 'diagnostics.jsonl'), 'utf8');
+    assert.match(diagRaw, /override_action_error/);
+    assert.equal(readOverrides(dataDir).archivedTasks['conv-keep-safe'], true);
+    assert.equal(readOverrides(dataDir).archivedTasks['conv-blocked'], undefined);
+
+    // Release lock -> subsequent action succeeds cleanly
+    fs.unlinkSync(lockPath);
+    const okSecond = await runtime.handleAction({ type: 'set_task_archived', conversationId: 'conv-after-lock', archived: true });
+    assert.equal(okSecond.ok, true);
+    const finalOverrides = readOverrides(dataDir);
+    assert.equal(finalOverrides.archivedTasks['conv-keep-safe'], true);
+    assert.equal(finalOverrides.archivedTasks['conv-after-lock'], true);
   } finally {
     await runtime.stop();
     fs.rmSync(root, { recursive: true, force: true });

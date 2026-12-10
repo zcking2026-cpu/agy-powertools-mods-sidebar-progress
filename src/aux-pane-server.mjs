@@ -362,25 +362,31 @@ export function startAuxPaneServer({
   }
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || '/', 'http://127.0.0.1');
-
-    if (req.method === 'GET' && url.pathname === '/') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(htmlPage);
-      return;
-    }
-    if (req.method === 'GET' && url.pathname === '/aux-client.js') {
-      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(clientJs);
-      return;
-    }
-
-    if (!isAuthorized(req, url)) {
-      sendJson(res, 401, { ok: false, error: 'unauthorized' });
+    let url;
+    try {
+      url = new URL(req.url || '/', 'http://127.0.0.1');
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'invalid_url' });
       return;
     }
 
     try {
+      if (req.method === 'GET' && url.pathname === '/') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(htmlPage);
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/aux-client.js') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(clientJs);
+        return;
+      }
+
+      if (!isAuthorized(req, url)) {
+        sendJson(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/snapshot') {
         const snap = await getSnapshot?.();
         sendJson(res, 200, snap || { projects: [], cdpStatus: { connected: false } });
@@ -405,7 +411,9 @@ export function startAuxPaneServer({
       }
       sendJson(res, 404, { ok: false, error: 'not_found' });
     } catch (err) {
-      sendJson(res, err?.statusCode || 500, { ok: false, error: err?.message || 'internal_error' });
+      if (!res.headersSent) {
+        sendJson(res, err?.statusCode || 500, { ok: false, error: err?.message || 'internal_error' });
+      }
     }
   });
 

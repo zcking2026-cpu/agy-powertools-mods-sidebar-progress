@@ -276,8 +276,11 @@ export function createGitInspector({
       );
     }
 
-    // 3. NUL-delimited status for exact branch, detached, and dirty counts
-    const statusRes = await runGit(workspacePath, [...filterDisableArgs, 'status', '--porcelain=v1', '-z', '-b']);
+    // 3. NUL-delimited status for exact branch, detached, and dirty counts (skip submodule worktree recursion)
+    const statusRes = await runGit(workspacePath, [
+      ...filterDisableArgs,
+      'status', '--porcelain=v1', '-z', '-b', '--ignore-submodules=dirty'
+    ]);
     if (!statusRes.ok) {
       return returnWithStaleFallback(key, prev, statusRes.timedOut ? 'git_timeout' : (statusRes.stderr.trim() || 'git_status_failed'));
     }

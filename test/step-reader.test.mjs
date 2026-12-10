@@ -334,3 +334,82 @@ test('hasCompletionEvidence distinguishes final planner reply from user-only or 
     fs.rmSync(appDir, { recursive: true, force: true });
   }
 });
+
+test('shallow cache eviction preserves completed deep scan results and prevents refresh loops (F-006)', async () => {
+  const appDir = mkAppDir();
+  try {
+    // 1. Conversation whose update_steps is within deepMaxChunks=2 but outside defaultMaxChunks=1
+    const cidRecovered = 'conv-deep-recovered';
+    writeBrainFile(
+      appDir,
+      cidRecovered,
+      '.system_generated/logs/chunks/transcript/00000000.jsonl',
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'update_steps', args: { steps: [{ title: 'A', status: 'done' }, { title: 'B', status: 'pending' }] } }]
+      }) + '\n'
+    );
+    writeBrainFile(
+      appDir,
+      cidRecovered,
+      '.system_generated/logs/chunks/transcript/00000001.jsonl',
+      JSON.stringify({ step_index: 2, type: 'TOOL_RESULT', content: 'noise' }) + '\n'
+    );
+
+    // 2. Conversation that exhausts EVEN deepMaxChunks=2
+    const cidExhausted = 'conv-deep-exhausted';
+    for (let i = 0; i < 4; i++) {
+      writeBrainFile(
+        appDir,
+        cidExhausted,
+        `.system_generated/logs/chunks/transcript/${String(i).padStart(8, '0')}.jsonl`,
+        JSON.stringify({ step_index: i + 1, type: 'TOOL_RESULT', content: 'deep noise ' + i }) + '\n'
+      );
+    }
+
+    // 3. Extra conversations to force eviction from a tiny shallow cache (maxCacheEntries: 2)
+    for (let k = 1; k <= 3; k++) {
+      writeBrainFile(
+        appDir,
+        `conv-evictor-${k}`,
+        '.system_generated/logs/transcript.jsonl',
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'ok ' + k }) + '\n'
+      );
+    }
+
+    const reader = createStepReader({ appDataDir: appDir, maxCacheEntries: 2, defaultMaxChunks: 1, deepMaxChunks: 2 });
+
+    // Initial shallow scans -> both hit budget
+    assert.equal(reader.readConversationSteps(cidRecovered).scanStatus, 'budget_exhausted');
+    assert.equal(reader.readConversationSteps(cidExhausted).scanStatus, 'budget_exhausted');
+
+    let recoveredCb = 0;
+    let exhaustedCb = 0;
+    assert.equal(reader.scheduleDeepScan(cidRecovered, () => { recoveredCb++; }), true);
+    assert.equal(reader.scheduleDeepScan(cidExhausted, () => { exhaustedCb++; }), true);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(recoveredCb, 1);
+    assert.equal(exhaustedCb, 0);
+
+    // Evict both entries from shallow cache by reading 3 unrelated conversations
+    for (let k = 1; k <= 3; k++) {
+      reader.readConversationSteps(`conv-evictor-${k}`);
+    }
+
+    // Re-reading after shallow eviction MUST retain recovered deep result & completed deepAttempted flag without restarting deep scans!
+    const afterEvictRec = reader.readConversationSteps(cidRecovered);
+    assert.equal(afterEvictRec.scanStatus, 'found');
+    assert.equal(afterEvictRec.completedSteps, 1);
+    assert.equal(afterEvictRec.totalSteps, 2);
+    assert.equal(afterEvictRec.deepAttempted, true);
+    assert.equal(reader.scheduleDeepScan(cidRecovered, () => { recoveredCb++; }), false);
+
+    const afterEvictEx = reader.readConversationSteps(cidExhausted);
+    assert.equal(afterEvictEx.scanStatus, 'budget_exhausted');
+    assert.equal(afterEvictEx.deepAttempted, true);
+    assert.equal(reader.scheduleDeepScan(cidExhausted, () => { exhaustedCb++; }), false);
+  } finally {
+    fs.rmSync(appDir, { recursive: true, force: true });
+  }
+});
