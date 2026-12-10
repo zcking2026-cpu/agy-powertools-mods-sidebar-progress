@@ -218,7 +218,10 @@ function emptyResult(conversationId, scanStatus = 'missing') {
     currentStepIndex: 0,
     currentStepTitle: '',
     trailingError: { hasError: false, message: '' },
+    hasCompletionEvidence: false,
     staleSteps: false,
+    deepAttempted: false,
+    stamp: '',
     updatedAtMs: null,
     lastTranscriptMs: null
   };
@@ -275,6 +278,8 @@ export function createStepReader({
     let foundStepsTs = null;
     let lastTranscriptMs = null;
     let trailingErrorResolved = false;
+    let outcomeResolved = false;
+    let hasCompletionEvidence = false;
     let trailingError = { hasError: false, message: '' };
     let hitBudget = false;
     let scannedChunks = 0;
@@ -294,18 +299,41 @@ export function createStepReader({
 
       const entries = parseLinesReverse(chunk.text, { dropFirstLine: chunk.truncated });
       for (const entry of entries) {
+        const entryType = String(entry.type || '');
+        const hasPlannerContent = entryType === 'PLANNER_RESPONSE'
+          && typeof entry.content === 'string'
+          && entry.content.trim().length > 0;
+        const hasPlannerTools = entryType === 'PLANNER_RESPONSE'
+          && Array.isArray(entry.tool_calls)
+          && entry.tool_calls.length > 0;
+
         if (!trailingErrorResolved) {
-          if (entry.type === 'ERROR_MESSAGE') {
+          if (entryType === 'ERROR_MESSAGE') {
             trailingErrorResolved = true;
             trailingError = {
               hasError: true,
               message: String(entry.content || entry.error || 'Execution error').trim().slice(0, 220)
             };
-          } else if (entry.type === 'PLANNER_RESPONSE' && (
-            (typeof entry.content === 'string' && entry.content.trim().length > 0)
-            || (Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0)
-          )) {
+          } else if (hasPlannerContent || hasPlannerTools) {
             trailingErrorResolved = true;
+          }
+        }
+
+        if (!outcomeResolved) {
+          if (entryType === 'ERROR_MESSAGE') {
+            outcomeResolved = true;
+            hasCompletionEvidence = false;
+          } else if (hasPlannerContent || hasPlannerTools) {
+            outcomeResolved = true;
+            hasCompletionEvidence = hasPlannerContent && !hasPlannerTools;
+          } else if (
+            entryType === 'USER_REQUEST'
+            || entryType === 'USER_MESSAGE'
+            || entryType === 'TOOL_RESULT'
+            || entryType === 'TOOL_OUTPUT'
+          ) {
+            outcomeResolved = true;
+            hasCompletionEvidence = false;
           }
         }
 
@@ -317,10 +345,10 @@ export function createStepReader({
           }
         }
 
-        if (foundUpdateSteps && trailingErrorResolved) break;
+        if (foundUpdateSteps && trailingErrorResolved && outcomeResolved) break;
       }
 
-      if (foundUpdateSteps && trailingErrorResolved) break;
+      if (foundUpdateSteps && trailingErrorResolved && outcomeResolved) break;
     }
 
     // Check optional task.md
@@ -361,14 +389,9 @@ export function createStepReader({
       source = 'update_steps';
       updatedAtMs = foundStepsTs ?? lastTranscriptMs;
       scanStatus = 'found';
-    } else if (hasMd) {
-      chosenSteps = mdTasks;
-      source = 'task.md';
-      updatedAtMs = mdMtimeMs;
-      scanStatus = 'found';
     } else if (hitBudget) {
       scanStatus = 'budget_exhausted';
-      // Preserve previously cached valid step counts rather than erasing them
+      // Preserve previously cached valid step counts rather than erasing them or regressing to older task.md
       const cachedValid = prev?.lastKnownGoodSteps || null;
       if (cachedValid && cachedValid.totalSteps > 0) {
         chosenSteps = cachedValid.steps;
@@ -376,19 +399,28 @@ export function createStepReader({
         updatedAtMs = cachedValid.updatedAtMs;
         staleSteps = true;
       }
+    } else if (hasMd) {
+      chosenSteps = mdTasks;
+      source = 'task.md';
+      updatedAtMs = mdMtimeMs;
+      scanStatus = 'found';
     }
 
     const normalized = chosenSteps
       ? normalizeNativeSteps(chosenSteps)
       : normalizeNativeSteps([]);
 
+    const deepAttempted = Boolean(deep || (prev && prev.stamp === stamp && prev.deepDone));
     const result = {
       conversationId,
       scanStatus,
       source,
       ...normalized,
       trailingError,
+      hasCompletionEvidence,
       staleSteps,
+      deepAttempted,
+      stamp,
       updatedAtMs,
       lastTranscriptMs
     };
@@ -397,18 +429,39 @@ export function createStepReader({
       ? { steps: normalized.steps, source, totalSteps: normalized.totalSteps, updatedAtMs }
       : (prev?.lastKnownGoodSteps || null);
 
-    touchCache(conversationId, { stamp, result, lastKnownGoodSteps, deepDone: deep });
+    touchCache(conversationId, { stamp, result, lastKnownGoodSteps, deepDone: deepAttempted });
     return result;
   }
 
+  function hasRenderChange(a, b) {
+    if (!a || !b) return true;
+    return a.scanStatus !== b.scanStatus
+      || a.source !== b.source
+      || a.completedSteps !== b.completedSteps
+      || a.skippedSteps !== b.skippedSteps
+      || a.totalSteps !== b.totalSteps
+      || a.staleSteps !== b.staleSteps
+      || a.hasCompletionEvidence !== b.hasCompletionEvidence
+      || Boolean(a.trailingError?.hasError) !== Boolean(b.trailingError?.hasError)
+      || String(a.trailingError?.message || '') !== String(b.trailingError?.message || '');
+  }
+
   function scheduleDeepScan(conversationId, onComplete) {
-    if (!isValidConversationId(conversationId) || deepPending.has(conversationId)) return false;
-    deepPending.add(conversationId);
+    if (!isValidConversationId(conversationId)) return false;
+    const cached = cache.get(conversationId);
+    if (!cached || cached.result.scanStatus !== 'budget_exhausted' || cached.deepDone) return false;
+    const pendingKey = `${conversationId}|${cached.stamp}`;
+    if (deepPending.has(pendingKey)) return false;
+
+    const beforeResult = cached.result;
+    deepPending.add(pendingKey);
     setImmediate(() => {
-      deepPending.delete(conversationId);
+      deepPending.delete(pendingKey);
       try {
         const res = readConversationSteps(conversationId, { deep: true });
-        onComplete?.(res);
+        if (hasRenderChange(beforeResult, res)) {
+          onComplete?.(res);
+        }
       } catch { /* best-effort background deep scan */ }
     });
     return true;

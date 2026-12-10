@@ -105,6 +105,7 @@ export function buildLocalOnlyGitCommand(args, baseEnv = process.env) {
         '-c', 'core.untrackedCache=false',
         '-c', 'credential.helper=',
         '-c', 'core.hooksPath=',
+        '-c', 'core.attributesFile=',
         ...args
       ];
   const env = {
@@ -253,8 +254,30 @@ export function createGitInspector({
       return returnWithStaleFallback(key, prev, top.stderr.trim() || 'git_rev_parse_failed');
     }
 
-    // 2. NUL-delimited status for exact branch, detached, and dirty counts
-    const statusRes = await runGit(workspacePath, ['status', '--porcelain=v1', '-z', '-b']);
+    // 2. Neutralize any configured external clean/smudge/process filters before worktree-aware status
+    const filterCfg = await runGit(workspacePath, [
+      'config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|smudge|process|required)$'
+    ]);
+    if (!filterCfg.ok && !(filterCfg.code === 1 && !filterCfg.stderr.trim())) {
+      return returnWithStaleFallback(key, prev, filterCfg.timedOut ? 'git_timeout' : 'git_filter_check_failed');
+    }
+    const filterDisableArgs = [];
+    const filterPrefixes = new Set();
+    for (const line of String(filterCfg.stdout || '').split(/\r?\n/)) {
+      const m = line.trim().match(/^(filter\..+)\.(?:clean|smudge|process|required)$/i);
+      if (m) filterPrefixes.add(m[1]);
+    }
+    for (const prefix of filterPrefixes) {
+      filterDisableArgs.push(
+        '-c', `${prefix}.clean=`,
+        '-c', `${prefix}.smudge=`,
+        '-c', `${prefix}.process=`,
+        '-c', `${prefix}.required=false`
+      );
+    }
+
+    // 3. NUL-delimited status for exact branch, detached, and dirty counts
+    const statusRes = await runGit(workspacePath, [...filterDisableArgs, 'status', '--porcelain=v1', '-z', '-b']);
     if (!statusRes.ok) {
       return returnWithStaleFallback(key, prev, statusRes.timedOut ? 'git_timeout' : (statusRes.stderr.trim() || 'git_status_failed'));
     }

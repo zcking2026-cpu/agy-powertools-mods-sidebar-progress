@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 
 import {
   ACTION_BINDING_NAME,
@@ -12,6 +13,8 @@ import {
   TELEMETRY_BINDING_NAME,
   createBindingActionRouter,
   createTelemetryRouter,
+  discoverHubTargets,
+  isValidLoopbackDebuggerUrl,
   resolveHeaderIdentities
 } from '../src/cdp-client.mjs';
 import { createSidebarRenderer } from '../src/sidebar-renderer.js';
@@ -48,12 +51,23 @@ class MockElement {
   appendChild(child) {
     child.parentNode = this;
     this.children.push(child);
+    this.doc?._notifyMutation?.({ type: 'childList', target: this, addedNodes: [child], removedNodes: [] });
     return child;
   }
   remove() {
     if (!this.parentNode) return;
-    this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+    const prevParent = this.parentNode;
+    prevParent.children = prevParent.children.filter((c) => c !== this);
     this.parentNode = null;
+    this.doc?._notifyMutation?.({ type: 'childList', target: prevParent, addedNodes: [], removedNodes: [this] });
+  }
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (cur.matches?.(sel)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
   }
   addEventListener(type, fn) {
     const list = this.listeners.get(type) || [];
@@ -153,8 +167,29 @@ test('CDP dual-world boundaries: telemetry rejects mutations, action requires ta
   // Valid telemetry snapshot accepted
   assert.equal(teleRouter.handleBindingCall({
     targetId: 'hub-1',
-    payload: JSON.stringify({ kind: 'telemetry_snapshot', headers: [], projects: [], conversations: [], capabilities: { hasStore: true } })
+    payload: JSON.stringify({
+      kind: 'telemetry_snapshot',
+      headers: [{ hid: 'h1', folderUri: 'file:///d:/p/a', childConversationIds: ['c1'] }],
+      projects: [{ projectId: 'p1', name: 'a', folderUri: 'file:///d:/p/a' }],
+      conversations: [],
+      capabilities: { hasStore: true }
+    })
   }), true);
+  assert.equal(receivedTelemetry.length, 1);
+
+  // F-003: Malformed nested telemetry (object childConversationIds / bad liveUpdateSteps / bad projects) rejected without throwing, preserving last valid state
+  assert.equal(teleRouter.handleBindingCall({
+    targetId: 'hub-1',
+    payload: JSON.stringify({ kind: 'telemetry_snapshot', headers: [{ hid: 'h1', childConversationIds: { bad: true } }] })
+  }), false);
+  assert.equal(teleRouter.handleBindingCall({
+    targetId: 'hub-1',
+    payload: JSON.stringify({ kind: 'telemetry_snapshot', conversations: [{ id: 'c1', liveUpdateSteps: { bad: 1 } }] })
+  }), false);
+  assert.equal(teleRouter.handleBindingCall({
+    targetId: 'hub-1',
+    payload: JSON.stringify({ kind: 'telemetry_snapshot', projects: ['not-an-object'] })
+  }), false);
   assert.equal(receivedTelemetry.length, 1);
 
   // Mutation attempt over telemetry binding strictly rejected
@@ -168,34 +203,71 @@ test('CDP dual-world boundaries: telemetry rejects mutations, action requires ta
     payload: JSON.stringify({ kind: 'telemetry_snapshot', headers: [] })
   }), false);
 
-  // Action router enforces targetId + executionContextId + nonce + allowlist
+  // F-001: Action router enforces targetId + executionContextId + nonce + expectedWorkspaceKey + mappingRevision
   const actions = [];
+  let currentRev = 1;
+  let currentHidTarget = { workspaceKey: 'd:/p/a', workspacePath: 'D:\\p\\a' };
   const actRouter = createBindingActionRouter({
     expectedTargetId: 'hub-1',
     expectedContextId: 42,
     expectedNonce: 'secret-nonce-123',
-    resolveHid: (hid) => (hid === 'h1' ? { workspaceKey: 'd:/p/a', workspacePath: 'D:\\p\\a' } : null),
-    resolveConversation: () => null,
+    getMappingRevision: () => currentRev,
+    resolveHid: (hid) => (hid === 'h1' ? currentHidTarget : null),
+    resolveConversation: (cid) => (cid === 'c1' ? { workspaceKey: 'd:/p/a', workspacePath: 'D:\\p\\a' } : null),
     onValidAction: (act) => actions.push(act)
   });
 
   assert.equal(actRouter.handleBindingCall({
     targetId: 'hub-1',
     executionContextId: 1, // wrong (main world!)
+    payload: JSON.stringify({ nonce: 'secret-nonce-123', type: 'set_project_override', hid: 'h1', expectedWorkspaceKey: 'd:/p/a', mappingRevision: 1, status: 'completed' })
+  }), false);
+  assert.equal(actRouter.handleBindingCall({
+    targetId: 'hub-1',
+    executionContextId: 42,
+    payload: JSON.stringify({ nonce: 'wrong', type: 'set_project_override', hid: 'h1', expectedWorkspaceKey: 'd:/p/a', mappingRevision: 1, status: 'completed' })
+  }), false);
+  // Missing expectedWorkspaceKey / stale revision rejected
+  assert.equal(actRouter.handleBindingCall({
+    targetId: 'hub-1',
+    executionContextId: 42,
     payload: JSON.stringify({ nonce: 'secret-nonce-123', type: 'set_project_override', hid: 'h1', status: 'completed' })
   }), false);
   assert.equal(actRouter.handleBindingCall({
     targetId: 'hub-1',
     executionContextId: 42,
-    payload: JSON.stringify({ nonce: 'wrong', type: 'set_project_override', hid: 'h1', status: 'completed' })
-  }), false);
-  assert.equal(actRouter.handleBindingCall({
-    targetId: 'hub-1',
-    executionContextId: 42,
-    payload: JSON.stringify({ nonce: 'secret-nonce-123', type: 'set_project_override', hid: 'h1', status: 'completed' })
+    payload: JSON.stringify({ nonce: 'secret-nonce-123', type: 'set_project_override', hid: 'h1', expectedWorkspaceKey: 'd:/p/a', mappingRevision: 1, status: 'completed' })
   }), true);
   assert.equal(actions.length, 1);
   assert.equal(actions[0].workspacePath, 'D:\\p\\a');
+
+  // If Page World telemetry remaps h1 from project A -> project B (rev 2), a stale trusted click for A (rev 1) MUST produce zero writes!
+  currentRev = 2;
+  currentHidTarget = { workspaceKey: 'd:/p/b', workspacePath: 'D:\\p\\b' };
+  assert.equal(actRouter.handleBindingCall({
+    targetId: 'hub-1',
+    executionContextId: 42,
+    payload: JSON.stringify({ nonce: 'secret-nonce-123', type: 'set_project_override', hid: 'h1', expectedWorkspaceKey: 'd:/p/a', mappingRevision: 1, status: 'completed' })
+  }), false);
+  assert.equal(actRouter.handleBindingCall({
+    targetId: 'hub-1',
+    executionContextId: 42,
+    payload: JSON.stringify({ nonce: 'secret-nonce-123', type: 'set_project_override', hid: 'h1', expectedWorkspaceKey: 'd:/p/a', mappingRevision: 2, status: 'completed' })
+  }), false);
+  assert.equal(actions.length, 1);
+
+  // Conversation action requires matching expectedWorkspaceKey
+  assert.equal(actRouter.handleBindingCall({
+    targetId: 'hub-1',
+    executionContextId: 42,
+    payload: JSON.stringify({ nonce: 'secret-nonce-123', type: 'set_task_override', conversationId: 'c1', expectedWorkspaceKey: 'd:/p/other', status: 'completed' })
+  }), false);
+  assert.equal(actRouter.handleBindingCall({
+    targetId: 'hub-1',
+    executionContextId: 42,
+    payload: JSON.stringify({ nonce: 'secret-nonce-123', type: 'set_task_override', conversationId: 'c1', expectedWorkspaceKey: 'd:/p/a', status: 'completed' })
+  }), true);
+  assert.equal(actions.length, 2);
 
   // Header resolution rejects ambiguous children and leaves unknown neutral
   const resolved = resolveHeaderIdentities([
@@ -231,6 +303,7 @@ test('sidebar-renderer enforces event.isTrusted === true and renders V2 project/
   });
 
   renderer.applySnapshot({
+    mappingRevision: 3,
     settings: { showConversationBadges: true },
     headersByHid: {
       h1: {
@@ -250,6 +323,7 @@ test('sidebar-renderer enforces event.isTrusted === true and renders V2 project/
       'conv-crash': {
         conversationId: 'conv-crash',
         taskKey: 'conv-crash',
+        workspaceKey: 'd:/p/a',
         title: '调试注入',
         effectiveStatus: 'crashed',
         completedSteps: 3,
@@ -277,29 +351,74 @@ test('sidebar-renderer enforces event.isTrusted === true and renders V2 project/
   doneBtn.dispatch('click', { isTrusted: false });
   assert.equal(sent.length, 0);
 
-  // Trusted click on action button dispatches action
+  // Trusted click on action button dispatches bound action with workspaceKey & mappingRevision
   doneBtn.dispatch('click', { isTrusted: true });
   assert.equal(sent.length, 1);
   assert.equal(sent[0].type, 'set_project_override');
   assert.equal(sent[0].status, 'completed');
+  assert.equal(sent[0].expectedWorkspaceKey, 'd:/p/a');
+  assert.equal(sent[0].mappingRevision, 3);
+
+  // Reopen popover for project A, then remap h1 -> project B: popover MUST auto-close (F-001)
+  h1.querySelector('.ptmod-sp-pill').dispatch('click', { isTrusted: true });
+  assert.equal(doc.body.querySelectorAll('.ptmod-sp-float').length, 1);
+  renderer.applySnapshot({
+    mappingRevision: 4,
+    settings: { showConversationBadges: true },
+    headersByHid: {
+      h1: {
+        workspaceKey: 'd:/p/b',
+        workspacePath: 'D:\\p\\b',
+        displayName: 'other',
+        headlineStatus: 'completed',
+        progressBadge: { visible: true, tone: 'success', icon: '✓', text: '✓ 完1' },
+        git: { badgeText: 'GH ✓', badgeTone: 'success' },
+        tasks: []
+      }
+    },
+    tasksByConversationId: {}
+  });
+  assert.equal(doc.body.querySelectorAll('.ptmod-sp-float').length, 0);
 
   renderer.dispose();
 });
 
-test('sidebar-renderer auto-disposes cleanly after heartbeat TTL expires on abrupt CDP disconnect', async () => {
+test('sidebar-renderer auto-disposes after heartbeat TTL even with an active MutationObserver and host repaints (F-004)', async () => {
   const doc = new MockDocument();
   const h1 = doc.createElement('div');
   h1.setAttribute('data-testid', 'project-header');
   h1.setAttribute('data-ptmod-sp-hid', 'h1');
   doc.body.appendChild(h1);
 
+  const row1 = doc.createElement('div');
+  row1.setAttribute('class', 'agy-sidebar-row');
+  const link1 = doc.createElement('a');
+  link1.setAttribute('href', '/c/c-ttl');
+  row1.appendChild(link1);
+  doc.body.appendChild(row1);
+
+  // Active mock MutationObserver hooked into MockDocument mutations
+  const observers = new Set();
+  doc._notifyMutation = (record) => {
+    for (const obs of observers) {
+      if (obs.active) obs.cb([record]);
+    }
+  };
+  class MockMutationObserver {
+    constructor(cb) { this.cb = cb; this.active = false; }
+    observe() { this.active = true; observers.add(this); }
+    disconnect() { this.active = false; observers.delete(this); }
+  }
+
+  // TTL (220ms) > repaint debounce (80ms) so self-renewing repaints would keep it alive if buggy
   const renderer = createSidebarRenderer(doc, {
     sendAction: () => {},
-    globalObj: {},
-    heartbeatTtlMs: 70
+    globalObj: { MutationObserver: MockMutationObserver },
+    heartbeatTtlMs: 220
   });
 
   renderer.applySnapshot({
+    mappingRevision: 1,
     settings: { showConversationBadges: true },
     headersByHid: {
       h1: {
@@ -312,16 +431,174 @@ test('sidebar-renderer auto-disposes cleanly after heartbeat TTL expires on abru
         tasks: []
       }
     },
-    tasksByConversationId: {}
+    tasksByConversationId: {
+      'c-ttl': {
+        conversationId: 'c-ttl',
+        workspaceKey: 'd:/p/a',
+        effectiveStatus: 'running',
+        badge: { visible: true, tone: 'primary', icon: '●', text: '● 1/3' }
+      }
+    }
   });
+  const beatAfterSnapshot = renderer.getState().lastHeartbeatMs;
   assert.ok(doc.getElementById('ptmod-sp-style'));
   assert.equal(h1.querySelectorAll('[data-agy-ext-root="agy-powertools-mods-sidebar-progress"]').length, 1);
 
-  // Stop sending heartbeats -> auto-dispose after 70ms
-  await new Promise((r) => setTimeout(r, 140));
+  // Simulate an external host sidebar DOM mutation at 40ms -> triggers 80ms debounced renderDOM(), MUST NOT renew heartbeat
+  await new Promise((r) => setTimeout(r, 40));
+  const extraHostNode = doc.createElement('div');
+  doc.body.appendChild(extraHostNode);
+  await new Promise((r) => setTimeout(r, 110));
+  assert.equal(renderer.getState().lastHeartbeatMs, beatAfterSnapshot);
+
+  // Wait past TTL -> auto-disposes cleanly even though observer was active and repainted
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(renderer.getState().disposed, true);
   assert.equal(doc.getElementById('ptmod-sp-style'), null);
   assert.equal(h1.querySelectorAll('[data-agy-ext-root="agy-powertools-mods-sidebar-progress"]').length, 0);
+  assert.equal(row1.querySelectorAll('[data-agy-ext-root="agy-powertools-mods-sidebar-progress"]').length, 0);
   assert.equal(h1.getAttribute('data-ptmod-sp-hid'), null);
+});
+
+test('CDP discovery rejects redirects and non-loopback/unexpected debugger WebSocket URLs (F-002)', async () => {
+  assert.equal(isValidLoopbackDebuggerUrl('ws://127.0.0.1:9222/devtools/page/ABC123', 9222), true);
+  assert.equal(isValidLoopbackDebuggerUrl('ws://127.0.0.1:9333/devtools/page/ABC123', 9222), false);
+  assert.equal(isValidLoopbackDebuggerUrl('ws://evil.example:9222/devtools/page/ABC123', 9222), false);
+  assert.equal(isValidLoopbackDebuggerUrl('ws://localhost:9222/devtools/page/ABC123', 9222), false);
+  assert.equal(isValidLoopbackDebuggerUrl('wss://127.0.0.1:9222/devtools/page/ABC123', 9222), false);
+  assert.equal(isValidLoopbackDebuggerUrl('ws://127.0.0.1:9222/other/ABC123', 9222), false);
+
+  let seenInit = null;
+  const hubs = await discoverHubTargets(9222, {
+    fetchImpl: async (_url, init) => {
+      seenInit = init;
+      return {
+        ok: true,
+        json: async () => ([
+          { id: 'ok', type: 'page', url: 'https://127.0.0.1:4444/c/1', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/OK' },
+          { id: 'exfil', type: 'page', url: 'https://127.0.0.1:4444/c/2', webSocketDebuggerUrl: 'ws://attacker.example:9222/devtools/page/BAD' },
+          { id: 'wrongport', type: 'page', url: 'https://127.0.0.1:4444/c/3', webSocketDebuggerUrl: 'ws://127.0.0.1:9999/devtools/page/BAD2' }
+        ])
+      };
+    }
+  });
+  assert.equal(seenInit?.redirect, 'error');
+  assert.deepEqual(hubs.map((h) => h.id), ['ok']);
+});
+
+test('Page-World observer emits same-length checklist & error updates and preserves ms timestamp precision (F-007, F-009)', async () => {
+  const emitted = [];
+  let agentSubscriber = null;
+  let currentSteps = [
+    { title: 'S1', status: 'done' },
+    { title: 'S2', status: 'pending' },
+    { title: 'S3', status: 'pending' }
+  ];
+  let currentError = '';
+
+  const reduxStore = {
+    getState: () => ({
+      trajectorySummaries: {
+        summaries: {
+          'c-live': {
+            summary: 'Live Task',
+            status: 2,
+            stepCount: 5,
+            lastModifiedTime: { seconds: 1700000000, nanos: 456000000 },
+            trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///d:/Project/live' }] }
+          }
+        }
+      }
+    }),
+    subscribe: () => () => {}
+  };
+
+  const agentStateProvider = {
+    getState: () => ({
+      conversationId: 'c-live',
+      status: 2,
+      waitingSteps: [],
+      turns: [{ startStepIndex: 0 }],
+      trajectorySlice: {
+        stepsSlice: { startIndex: 0 },
+        stepsInSlice: [
+          {
+            status: 3,
+            step: {
+              case: 'plannerResponse',
+              value: { toolCalls: [{ name: 'update_steps', args: { steps: currentSteps } }] }
+            }
+          },
+          ...(currentError ? [{ status: 3, step: { case: 'errorMessage', value: { error: { userErrorMessage: currentError } } } }] : [])
+        ]
+      }
+    }),
+    subscribe: (fn) => { agentSubscriber = fn; return () => { agentSubscriber = null; }; }
+  };
+
+  const fakeEl = {
+    __reactFiber$test: {
+      tag: 10,
+      memoizedProps: { value: { store: reduxStore, cascadeContext: { state: { agentStateProvider } } } },
+      return: null
+    }
+  };
+  const mockDoc = {
+    body: { firstElementChild: fakeEl },
+    querySelector: (sel) => (sel.includes('Message input') ? fakeEl : null),
+    querySelectorAll: (sel) => (sel.includes('Message input') ? [fakeEl] : [])
+  };
+
+  const sandbox = {
+    document: mockDoc,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    decodeURIComponent,
+    [TELEMETRY_BINDING_NAME]: (raw) => {
+      const ok = router.handleBindingCall({ targetId: 'hub-vm', payload: raw });
+      assert.equal(ok, true);
+    }
+  };
+  const router = createTelemetryRouter({
+    expectedTargetId: 'hub-vm',
+    onTelemetry: (snap) => emitted.push(snap)
+  });
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(PAGE_WORLD_OBSERVER_EXPRESSION, sandbox);
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0].conversations[0].lastModifiedMs, 1700000000456);
+    assert.equal(emitted[0].conversations[0].liveUpdateSteps[1].status, 'pending');
+    assert.equal(emitted[0].conversations[0].lastGenError, '');
+
+    // Mutate checklist content WITHOUT changing length (3 -> 3) AND set error text while Redux store stays identical
+    currentSteps = [
+      { title: 'S1', status: 'done' },
+      { title: 'S2', status: 'done' },
+      { title: 'S3', status: 'pending' }
+    ];
+    currentError = 'upstream quota exceeded';
+    assert.equal(typeof agentSubscriber, 'function');
+    agentSubscriber();
+    await new Promise((r) => setTimeout(r, 320));
+
+    assert.equal(emitted.length, 2);
+    assert.equal(emitted[1].conversations[0].liveUpdateSteps[1].status, 'done');
+    assert.equal(emitted[1].conversations[0].lastGenError, 'upstream quota exceeded');
+  } finally {
+    sandbox.__ptmodSpPageDispose?.();
+  }
 });
 
 test('Aux Pane server enforces constant-time token auth and supports no-CDP workspace enrollment & overrides', async () => {

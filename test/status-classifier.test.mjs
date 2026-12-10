@@ -120,6 +120,22 @@ test('classifyTask maps crashed, interrupted, completed, and unknown totally', (
   });
   assert.equal(unknownTask.effectiveStatus, 'unknown');
   assert.equal(formatTaskBadge(unknownTask).text, '？');
+
+  // Absent checklist without normal termination AND without explicit completion evidence -> MUST be unknown (F-008)
+  const unknownNoEvidence = classifyTask({
+    conversationId: 'c-unk-2',
+    nativeSummary: { status: 1, hasHistory: true, lastModifiedMs: 4000 },
+    stepInfo: { scanStatus: 'confirmed_none', hasCompletionEvidence: false, completedSteps: 0, skippedSteps: 0, totalSteps: 0, remainingSteps: 0, lastTranscriptMs: 4000 }
+  });
+  assert.equal(unknownNoEvidence.effectiveStatus, 'unknown');
+
+  // Absent checklist WITH explicit completion evidence -> completed
+  const completedWithEvidence = classifyTask({
+    conversationId: 'c-done-3',
+    nativeSummary: { status: 1, lastModifiedMs: 4000 },
+    stepInfo: { scanStatus: 'confirmed_none', hasCompletionEvidence: true, completedSteps: 0, skippedSteps: 0, totalSteps: 0, remainingSteps: 0, lastTranscriptMs: 4000 }
+  });
+  assert.equal(completedWithEvidence.effectiveStatus, 'completed');
 });
 
 test('stale task and project completed overrides suspend automatically on newer activity or active error/running', () => {
@@ -155,6 +171,27 @@ test('stale task and project completed overrides suspend automatically on newer 
   assert.ok(agg.projectOverrideSuspendedReason);
   assert.equal(agg.remainingTaskCount, 1);
   assert.equal(agg.completedTaskCount, 0);
+
+  // Equal-timestamp native crash MUST suspend both task-level and project-level completed overrides (F-009)
+  const equalTsCrash = classifyTask({
+    conversationId: 'c-crash-eq',
+    nativeSummary: { status: 1, terminationReason: 3, lastModifiedMs: 5000 },
+    stepInfo: { scanStatus: 'found', completedSteps: 2, skippedSteps: 0, totalSteps: 5, remainingSteps: 3 },
+    taskOverride: { status: 'completed', completedSteps: 5, totalSteps: 5, setAtMs: 5000 }
+  });
+  assert.equal(equalTsCrash.effectiveStatus, 'crashed');
+  assert.equal(equalTsCrash.overrideSuspended, true);
+
+  const aggCrash = aggregateProject({
+    workspaceKey: 'd:/p/crash-eq',
+    workspacePath: 'd:\\p\\crash-eq',
+    displayName: 'crash-eq',
+    tasks: [equalTsCrash],
+    projectOverride: { status: 'completed', setAtMs: 5000 }
+  });
+  assert.equal(aggCrash.projectOverrideActive, false);
+  assert.equal(aggCrash.headlineStatus, 'crashed');
+  assert.equal(aggCrash.remainingTaskCount, 1);
 });
 
 test('aggregateProject preserves completed+remaining+unknown===total and formats badges accurately', () => {

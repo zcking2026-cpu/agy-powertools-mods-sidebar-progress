@@ -130,7 +130,8 @@ export function buildSharedSnapshot({
   nativeConversationsByWorkspace = new Map(),
   stepInfoByConversationId = new Map(),
   gitByWorkspaceKey = new Map(),
-  cdpStatus = { connected: false }
+  cdpStatus = { connected: false },
+  scanCoverage = null
 }) {
   const allKeys = new Set();
   for (const key of discoveredWorkspaces.keys()) allKeys.add(key);
@@ -214,14 +215,19 @@ export function buildSharedSnapshot({
     return (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
   });
 
-  const noCdpNotice = cdpStatus?.connected
-    ? ''
-    : '当前未连接 Antigravity 调试端口（CDP）：自动发现已覆盖含本地会话记录的项目；从未发起对话的空项目可点击上方“+ 添加本地项目目录”纳入监控。';
+  let noCdpNotice = '';
+  if (!cdpStatus?.connected) {
+    const coverageHint = scanCoverage && !scanCoverage.complete
+      ? `（正在增量索引本地会话库 ${scanCoverage.indexedDbCount}/${scanCoverage.totalDbCount}…）`
+      : '';
+    noCdpNotice = `当前未连接 Antigravity 调试端口（CDP）：自动发现已覆盖含本地会话记录的项目${coverageHint}；从未发起对话的空项目可点击上方“+ 添加本地项目目录”纳入监控。`;
+  }
 
   return {
     generatedAtMs: Date.now(),
     cdpStatus,
     capabilities: cdpStatus?.capabilities || null,
+    scanCoverage: scanCoverage || null,
     noCdpNotice,
     settings: overrides?.settings || {},
     projects,

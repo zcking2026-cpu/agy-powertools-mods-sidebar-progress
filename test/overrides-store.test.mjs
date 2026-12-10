@@ -180,23 +180,41 @@ test('readOverrides migrates legacy V1 state.json once without deleting state.js
 test('dead-lock two-contender reclaim, transient I/O retry, and corrupt .bak recovery', () => {
   const dir = mkTempDir();
   try {
-    // 1. Seed valid overrides + .bak
+    // 1. Seed legacy V1 state.json, migrate, then edit in V2 so V2 differs from legacy V1
+    fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({
+      schemaVersion: 1,
+      projects: { 'd:/legacy/stale': { workspacePath: 'd:\\legacy\\stale', ignored: true } }
+    }), 'utf8');
     updateOverrides((st) => {
+      delete st.ignoredWorkspaces['d:/legacy/stale'];
       st.archivedTasks['conv-keep'] = true;
       return { ok: true };
     }, { dataDir: dir, now: () => 1000 });
 
-    // 2. Corrupt overrides.json -> restores from overrides.json.bak & quarantines corrupt file
+    // 2. Corrupt overrides.json -> restores from overrides.json.bak across consecutive reads & subsequent edit
     fs.writeFileSync(path.join(dir, 'overrides.json'), '{broken json', 'utf8');
-    const recovered = readOverrides(dir, { now: () => 2000 });
-    assert.equal(recovered.archivedTasks['conv-keep'], true);
+    const recovered1 = readOverrides(dir, { now: () => 2000 });
+    assert.equal(recovered1.archivedTasks['conv-keep'], true);
+    assert.equal(recovered1.ignoredWorkspaces['d:/legacy/stale'], undefined);
     const filesAfterCorrupt = fs.readdirSync(dir);
     assert.ok(filesAfterCorrupt.some((f) => f.startsWith('overrides.json.corrupt.')));
 
+    // Second consecutive read (while overrides.json is still absent) MUST still prefer valid V2 .bak over V1 state.json
+    const recovered2 = readOverrides(dir, { now: () => 2500 });
+    assert.equal(recovered2.archivedTasks['conv-keep'], true);
+    assert.equal(recovered2.ignoredWorkspaces['d:/legacy/stale'], undefined);
+
+    // Subsequent edit after recovery persists BOTH recovered V2 overrides and the new edit cleanly
+    const afterEdit = updateOverrides((st) => {
+      st.archivedTasks['conv-added-after-recovery'] = true;
+      return { ok: true };
+    }, { dataDir: dir, now: () => 3000 });
+    assert.equal(afterEdit.state.archivedTasks['conv-keep'], true);
+    assert.equal(afterEdit.state.archivedTasks['conv-added-after-recovery'], true);
+    assert.equal(fs.existsSync(path.join(dir, 'overrides.json')), true);
+
     // 3. Transient EBUSY retries without wiping overrides.json
     let attempts = 0;
-    const origContent = fs.readFileSync(path.join(dir, 'overrides.json.bak'), 'utf8');
-    fs.writeFileSync(path.join(dir, 'overrides.json'), origContent, 'utf8');
     const readWithRetry = readOverrides(dir, {
       retryDelaysMs: [1, 1, 1],
       readFileSyncImpl: (p, enc) => {

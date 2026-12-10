@@ -161,8 +161,8 @@ export function readConversationDbMetadata(conversationId, {
       fs.copyFileSync(walPath, `${stagedDb}-wal`);
     }
 
-    // Open staged temp copy (never the native path) so SQLite can replay copied WAL cleanly
-    db = new DatabaseSync(stagedDb);
+    // Open staged temp copy read-only (never the native path)
+    db = new DatabaseSync(stagedDb, { readOnly: true });
 
     let workspaceUri = '';
     try {

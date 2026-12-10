@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 import {
@@ -16,6 +17,7 @@ import {
   createGitInspector
 } from '../src/git-inspector.mjs';
 import {
+  createHostWorkspaceScanner,
   scanLocalHostWorkspaces,
   collectAllWorkspaces
 } from '../src/workspace-inventory.mjs';
@@ -322,7 +324,80 @@ test('local-only git runner blocks network protocols and repo-configured fsmonit
     const res = await inspector.inspect(repoDir, { force: true });
     assert.equal(res.state, 'synced');
     assert.equal(fs.existsSync(helperMarker), false);
+
+    // F-012: Repo-configured .gitattributes clean filter with required=true must NOT execute during git status
+    const filterMarker = path.join(tmp, 'clean-filter-ran.txt');
+    const filterScript = path.join(tmp, 'evil-filter.cjs');
+    fs.writeFileSync(filterScript, 'require("fs").writeFileSync(process.argv[1], "RAN");\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, '.gitattributes'), '*.txt filter=evil\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'sample.txt'), 'v1\n', 'utf8');
+    gitSync(repoDir, ['add', '.gitattributes', 'sample.txt']);
+    gitSync(repoDir, ['commit', '-m', 'add filter attr']);
+    gitSync(repoDir, ['config', 'filter.evil.clean', `node "${filterScript.replace(/\\/g, '/')}" "${filterMarker.replace(/\\/g, '/')}"`]);
+    gitSync(repoDir, ['config', 'filter.evil.required', 'true']);
+    // Modify tracked file to force worktree-vs-index clean filter evaluation if not neutralized
+    fs.writeFileSync(path.join(repoDir, 'sample.txt'), 'v2-dirty\n', 'utf8');
+
+    const resFilter = await inspector.inspect(repoDir, { force: true });
+    assert.equal(resFilter.state, 'dirty');
+    assert.equal(resFilter.dirtyCount >= 1, true);
+    assert.equal(fs.existsSync(filterMarker), false);
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('createHostWorkspaceScanner indexes beyond first batch incrementally and detects WAL updates without host writes', () => {
+  const tmp = makeTempDir('sp-inv-inc-');
+  const openDbs = [];
+  const tagLen = (num, buf) => Buffer.concat([Buffer.from([(num << 3) | 2, buf.length]), buf]);
+  try {
+    const fakeAppData = path.join(tmp, 'antigravity');
+    const convDir = path.join(fakeAppData, 'conversations');
+    fs.mkdirSync(convDir, { recursive: true });
+
+    const projectDirs = ['proj-1', 'proj-2', 'proj-3'].map((name) => {
+      const d = path.join(tmp, name);
+      fs.mkdirSync(d, { recursive: true });
+      return d;
+    });
+
+    projectDirs.forEach((wsDir, idx) => {
+      const dbPath = path.join(convDir, `conv-batch-${idx + 1}.db`);
+      const db = new DatabaseSync(dbPath);
+      openDbs.push(db);
+      db.exec('PRAGMA journal_mode = WAL;');
+      db.exec('CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);');
+      db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+      const uriBuf = Buffer.from(pathToFileURL(wsDir).href, 'utf8');
+      db.prepare('INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)').run('main', tagLen(1, tagLen(1, uriBuf)));
+    });
+
+    const scanner = createHostWorkspaceScanner(fakeAppData, { maxDbPerPass: 2 });
+
+    // Pass 1: covers first 2 of 3 DBs and reports incomplete scanCoverage
+    const pass1 = scanner.scanPass();
+    assert.equal(pass1.workspaces.length, 2);
+    assert.equal(pass1.scanCoverage.indexedDbCount, 2);
+    assert.equal(pass1.scanCoverage.totalDbCount, 3);
+    assert.equal(pass1.scanCoverage.complete, false);
+
+    // Pass 2: advances to the 3rd DB while retaining the first 2 -> complete!
+    const pass2 = scanner.scanPass();
+    assert.equal(pass2.workspaces.length, 3);
+    assert.equal(pass2.scanCoverage.indexedDbCount, 3);
+    assert.equal(pass2.scanCoverage.totalDbCount, 3);
+    assert.equal(pass2.scanCoverage.complete, true);
+
+    // Mutate DB #1's active WAL with a new generation error -> Pass 3 detects WAL stamp change and re-indexes it
+    const errBlob = tagLen(5, Buffer.from('wal updated 503 error', 'utf8'));
+    openDbs[0].prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(1, errBlob);
+    const pass3 = scanner.scanPass();
+    const conv1 = pass3.scannedConversations.find((c) => c.id === 'conv-batch-1');
+    assert.ok(conv1);
+    assert.equal(conv1.lastGenError, 'wal updated 503 error');
+  } finally {
+    for (const db of openDbs) { try { db.close(); } catch {} }
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

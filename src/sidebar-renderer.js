@@ -48,8 +48,10 @@ export function createSidebarRenderer(doc, {
   let disposed = false;
   let lastSnapshot = null;
   let activeFloat = null;
+  let activeFloatTarget = null;
   let hoverTimer = null;
   let observer = null;
+  let isRendering = false;
   let lastHeartbeatMs = Date.now();
   let watchdogTimer = null;
 
@@ -123,9 +125,10 @@ export function createSidebarRenderer(doc, {
       activeFloat.remove();
       activeFloat = null;
     }
+    activeFloatTarget = null;
   }
 
-  function mountFloat(anchor, contentNode, isPopover = false) {
+  function mountFloat(anchor, contentNode, isPopover = false, targetMeta = null) {
     closeFloat();
     if (!doc.body) return;
     const rect = typeof anchor.getBoundingClientRect === 'function'
@@ -142,9 +145,10 @@ export function createSidebarRenderer(doc, {
     }
     doc.body.appendChild(box);
     activeFloat = box;
+    activeFloatTarget = isPopover ? targetMeta : null;
   }
 
-  function buildProjectFloatContent(hid, proj, interactive) {
+  function buildProjectFloatContent(hid, proj, interactive, mappingRevision) {
     const summaryText = `内部任务汇总：已完成 ${proj.completedTaskCount || 0} 个 · 还差 ${proj.remainingTaskCount || 0} 个`
       + (proj.unknownTaskCount > 0 ? ` · 待确认 ${proj.unknownTaskCount} 个` : '');
 
@@ -194,11 +198,18 @@ export function createSidebarRenderer(doc, {
     }
 
     if (interactive) {
+      const boundPayload = () => ({
+        hid,
+        expectedWorkspaceKey: proj.workspaceKey,
+        mappingRevision: (activeFloatTarget?.kind === 'project' && activeFloatTarget.hid === hid && Number.isInteger(activeFloatTarget.mappingRevision))
+          ? activeFloatTarget.mappingRevision
+          : (Number.isInteger(mappingRevision) ? mappingRevision : 0)
+      });
       const btns = el('div', { className: 'ptmod-sp-btn-row' },
-        trustedBtn('✓ 标记完成', () => { sendAction({ type: 'set_project_override', hid, status: 'completed' }); closeFloat(); }),
-        trustedBtn('恢复自动', () => { sendAction({ type: 'clear_project_override', hid }); closeFloat(); }),
-        trustedBtn('刷新 Git', () => { sendAction({ type: 'refresh_git', hid }); closeFloat(); }),
-        trustedBtn('忽略项目', () => { sendAction({ type: 'set_ignored', hid, ignored: true }); closeFloat(); }),
+        trustedBtn('✓ 标记完成', () => { sendAction({ type: 'set_project_override', ...boundPayload(), status: 'completed' }); closeFloat(); }),
+        trustedBtn('恢复自动', () => { sendAction({ type: 'clear_project_override', ...boundPayload() }); closeFloat(); }),
+        trustedBtn('刷新 Git', () => { sendAction({ type: 'refresh_git', ...boundPayload() }); closeFloat(); }),
+        trustedBtn('忽略项目', () => { sendAction({ type: 'set_ignored', ...boundPayload(), ignored: true }); closeFloat(); }),
         trustedBtn('关闭', () => closeFloat())
       );
       frag.appendChild(btns);
@@ -222,12 +233,16 @@ export function createSidebarRenderer(doc, {
     if (task.staleSteps) frag.appendChild(el('div', { className: 'ptmod-sp-float-sub' }, '日志较长，正在后台补扫最新步骤（当前展示最近缓存步数）'));
     if (interactive) {
       const cid = task.conversationId || task.taskKey;
+      const bound = {
+        conversationId: cid,
+        expectedWorkspaceKey: task.workspaceKey || ''
+      };
       frag.appendChild(el('div', { className: 'ptmod-sp-btn-row' },
-        trustedBtn('✓ 完成', () => { sendAction({ type: 'set_task_override', conversationId: cid, status: 'completed', currentTotalSteps: task.totalSteps || 0 }); closeFloat(); }),
-        trustedBtn('⏳ 待条件', () => { sendAction({ type: 'set_task_override', conversationId: cid, status: 'needs_condition', currentCompletedSteps: task.completedSteps || 0, currentTotalSteps: task.totalSteps || 0, conditionNote: '等待前置条件满足' }); closeFloat(); }),
-        trustedBtn('✕ 异常', () => { sendAction({ type: 'set_task_override', conversationId: cid, status: 'crashed', currentCompletedSteps: task.completedSteps || 0, currentTotalSteps: task.totalSteps || 0 }); closeFloat(); }),
-        trustedBtn('恢复自动', () => { sendAction({ type: 'clear_task_override', conversationId: cid }); closeFloat(); }),
-        trustedBtn('归档', () => { sendAction({ type: 'set_task_archived', conversationId: cid, archived: true }); closeFloat(); }),
+        trustedBtn('✓ 完成', () => { sendAction({ type: 'set_task_override', ...bound, status: 'completed', currentTotalSteps: task.totalSteps || 0 }); closeFloat(); }),
+        trustedBtn('⏳ 待条件', () => { sendAction({ type: 'set_task_override', ...bound, status: 'needs_condition', currentCompletedSteps: task.completedSteps || 0, currentTotalSteps: task.totalSteps || 0, conditionNote: '等待前置条件满足' }); closeFloat(); }),
+        trustedBtn('✕ 异常', () => { sendAction({ type: 'set_task_override', ...bound, status: 'crashed', currentCompletedSteps: task.completedSteps || 0, currentTotalSteps: task.totalSteps || 0 }); closeFloat(); }),
+        trustedBtn('恢复自动', () => { sendAction({ type: 'clear_task_override', ...bound }); closeFloat(); }),
+        trustedBtn('归档', () => { sendAction({ type: 'set_task_archived', ...bound, archived: true }); closeFloat(); }),
         trustedBtn('关闭', () => closeFloat())
       ));
     }
@@ -257,7 +272,7 @@ export function createSidebarRenderer(doc, {
     for (const node of existing) node.remove();
   }
 
-  function renderProjectHeader(headerEl, hid, proj) {
+  function renderProjectHeader(headerEl, hid, proj, mappingRevision) {
     clearContainer(headerEl);
     if (!proj || proj.ignored) return;
 
@@ -269,14 +284,19 @@ export function createSidebarRenderer(doc, {
 
     const onEnter = () => {
       if (activeFloat?.getAttribute('data-ptmod-sp-popover') === 'true') return;
-      mountFloat(wrap, buildProjectFloatContent(hid, proj, false), false);
+      mountFloat(wrap, buildProjectFloatContent(hid, proj, false, mappingRevision), false);
     };
     const onLeave = () => {
       if (activeFloat?.getAttribute('data-ptmod-sp-popover') === 'true') return;
       hoverTimer = setTimeout(closeFloat, 150);
     };
     const onClick = () => {
-      mountFloat(wrap, buildProjectFloatContent(hid, proj, true), true);
+      mountFloat(
+        wrap,
+        buildProjectFloatContent(hid, proj, true, mappingRevision),
+        true,
+        { kind: 'project', hid, workspaceKey: proj.workspaceKey, mappingRevision: Number.isInteger(mappingRevision) ? mappingRevision : 0 }
+      );
     };
 
     if (proj.progressBadge?.visible) {
@@ -312,44 +332,99 @@ export function createSidebarRenderer(doc, {
       hoverTimer = setTimeout(closeFloat, 150);
     };
     const onClick = () => {
-      mountFloat(wrap, buildTaskFloatContent(task, true), true);
+      mountFloat(
+        wrap,
+        buildTaskFloatContent(task, true),
+        true,
+        { kind: 'task', conversationId: task.conversationId || task.taskKey, workspaceKey: task.workspaceKey || '' }
+      );
     };
     wrap.appendChild(makePill(task.badge.text, task.badge.tone, isLive, onEnter, onLeave, onClick));
     rowEl.appendChild(wrap);
   }
 
+  function renderDOM() {
+    if (disposed || !lastSnapshot) return;
+    isRendering = true;
+    try {
+      const snapshot = lastSnapshot;
+      const mappingRevision = Number.isInteger(snapshot.mappingRevision) ? snapshot.mappingRevision : 0;
+      ensureStyle();
+
+      const headersByHid = snapshot.headersByHid || {};
+      const headers = doc.querySelectorAll('[data-testid="project-header"]');
+      for (const hEl of headers) {
+        const hid = hEl.getAttribute('data-ptmod-sp-hid') || '';
+        if (hid && headersByHid[hid]) {
+          renderProjectHeader(hEl, hid, headersByHid[hid], mappingRevision);
+        } else {
+          clearContainer(hEl);
+        }
+      }
+
+      const showConv = snapshot.settings?.showConversationBadges !== false;
+      const tasksByCid = snapshot.tasksByConversationId || {};
+      const rows = doc.querySelectorAll('.agy-sidebar-row');
+      for (const row of rows) {
+        if (!showConv) {
+          clearContainer(row);
+          continue;
+        }
+        const cid = extractConvIdFromRow(row);
+        if (cid && tasksByCid[cid]) {
+          renderConversationRow(row, tasksByCid[cid]);
+        } else {
+          clearContainer(row);
+        }
+      }
+    } finally {
+      isRendering = false;
+    }
+  }
+
   function applySnapshot(snapshot) {
     if (disposed || !snapshot) return;
+    // Renew watchdog strictly on Sidecar snapshot receipt (never on DOM repaints)
     heartbeat();
     lastSnapshot = snapshot;
-    ensureStyle();
 
-    const headersByHid = snapshot.headersByHid || {};
-    const headers = doc.querySelectorAll('[data-testid="project-header"]');
-    for (const hEl of headers) {
-      const hid = hEl.getAttribute('data-ptmod-sp-hid') || '';
-      if (hid && headersByHid[hid]) {
-        renderProjectHeader(hEl, hid, headersByHid[hid]);
-      } else {
-        clearContainer(hEl);
+    // Close open popover immediately if its bound target changed or disappeared
+    if (activeFloat && activeFloatTarget) {
+      if (activeFloatTarget.kind === 'project') {
+        const current = snapshot.headersByHid?.[activeFloatTarget.hid];
+        if (!current || current.workspaceKey !== activeFloatTarget.workspaceKey) {
+          closeFloat();
+        } else if (Number.isInteger(snapshot.mappingRevision)) {
+          activeFloatTarget.mappingRevision = snapshot.mappingRevision;
+        }
+      } else if (activeFloatTarget.kind === 'task') {
+        const current = snapshot.tasksByConversationId?.[activeFloatTarget.conversationId];
+        if (!current || current.workspaceKey !== activeFloatTarget.workspaceKey) {
+          closeFloat();
+        }
       }
     }
 
-    const showConv = snapshot.settings?.showConversationBadges !== false;
-    const tasksByCid = snapshot.tasksByConversationId || {};
-    const rows = doc.querySelectorAll('.agy-sidebar-row');
-    for (const row of rows) {
-      if (!showConv) {
-        clearContainer(row);
-        continue;
-      }
-      const cid = extractConvIdFromRow(row);
-      if (cid && tasksByCid[cid]) {
-        renderConversationRow(row, tasksByCid[cid]);
-      } else {
-        clearContainer(row);
-      }
+    renderDOM();
+  }
+
+  function isOwnedNode(node) {
+    if (!node || typeof node !== 'object') return false;
+    if (node.getAttribute?.('data-agy-ext-root') === EXT_ROOT_ID) return true;
+    if (node.getAttribute?.('id') === STYLE_ID) return true;
+    if (node.closest?.(`[data-agy-ext-root="${EXT_ROOT_ID}"]`)) return true;
+    return false;
+  }
+
+  function isRelevantMutationRecord(r) {
+    if (!r) return false;
+    if (isOwnedNode(r.target)) return false;
+    const added = Array.from(r.addedNodes || []);
+    const removed = Array.from(r.removedNodes || []);
+    if (added.length > 0 || removed.length > 0) {
+      return [...added, ...removed].some((n) => !isOwnedNode(n));
     }
+    return true;
   }
 
   function onDocClick(ev) {
@@ -367,13 +442,13 @@ export function createSidebarRenderer(doc, {
   if (typeof globalObj.MutationObserver === 'function' && doc.body) {
     let scheduled = false;
     observer = new globalObj.MutationObserver((records) => {
-      if (disposed || !lastSnapshot || scheduled) return;
-      const relevant = records.some((r) => !r.target?.closest?.(`[data-agy-ext-root="${EXT_ROOT_ID}"]`));
+      if (disposed || isRendering || !lastSnapshot || scheduled) return;
+      const relevant = Array.from(records || []).some(isRelevantMutationRecord);
       if (!relevant) return;
       scheduled = true;
       setTimeout(() => {
         scheduled = false;
-        if (!disposed && lastSnapshot) applySnapshot(lastSnapshot);
+        if (!disposed && lastSnapshot) renderDOM();
       }, 80);
     });
     try {

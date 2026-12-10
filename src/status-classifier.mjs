@@ -89,7 +89,7 @@ export function classifyTask({
   } else if (taskOverride && typeof taskOverride === 'object' && taskOverride.status) {
     const ovSetAt = Number(taskOverride.setAtMs || 0);
     const newerActivity = latestActivityMs > ovSetAt;
-    const shouldSuspend = (taskOverride.status === 'completed' && newerActivity)
+    const shouldSuspend = (taskOverride.status === 'completed' && (isCrash || newerActivity))
       || (newerActivity && (isCrash || isCancel));
     if (shouldSuspend) {
       overrideSuspended = true;
@@ -122,7 +122,7 @@ export function classifyTask({
       effectiveStatus = 'completed';
     } else if (
       TERMINATION_COMPLETE_REASONS.has(termReason)
-      || (si.scanStatus === 'confirmed_none' && (rawStatus === 1 || ns.hasHistory || si.lastTranscriptMs > 0))
+      || (si.scanStatus === 'confirmed_none' && Boolean(si.hasCompletionEvidence))
     ) {
       effectiveStatus = 'completed';
     } else {

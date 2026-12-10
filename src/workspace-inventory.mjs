@@ -10,9 +10,9 @@ import {
 import { readConversationDbMetadata } from './db-reader.mjs';
 
 const FILE_URI_RE = /file:\/\/\/[^\s"'<>|]+/gi;
-const MAX_ANNOTATION_FILES = 150;
+const DEFAULT_MAX_ANNOTATIONS_PER_PASS = 150;
 const MAX_ANNOTATION_BYTES = 32 * 1024;
-const DEFAULT_MAX_DB_SCAN = 80;
+const DEFAULT_MAX_DB_PER_PASS = 80;
 
 function isExistingDirectory(dirPath) {
   if (!dirPath) return false;
@@ -23,101 +23,206 @@ function isExistingDirectory(dirPath) {
   }
 }
 
-export function scanLocalHostWorkspaces(appDataDir = getAntigravityDataDir(), { maxDbScan = DEFAULT_MAX_DB_SCAN } = {}) {
-  const found = new Map();
-  const conversationToWorkspace = {};
-  const scannedConversations = [];
-
-  const registerDir = (decoded, source) => {
-    if (!decoded) return '';
-    const key = normalizeWorkspaceKey(decoded);
-    if (!key) return '';
-    if (!isExistingDirectory(decoded)) return '';
-    if (!found.has(key)) {
-      found.set(key, {
-        workspaceKey: key,
-        workspacePath: path.resolve(decoded),
-        displayName: displayNameFromWorkspacePath(decoded) || key,
-        source
-      });
-    }
-    return key;
-  };
-
-  // 1. Scan read-only annotations/*.pbtxt
-  const annDir = path.join(appDataDir, 'annotations');
+function statFileStamp(filePath) {
   try {
-    if (fs.statSync(annDir).isDirectory()) {
-      const files = fs.readdirSync(annDir)
-        .filter((f) => f.endsWith('.pbtxt') || f.endsWith('.json'))
-        .slice(0, MAX_ANNOTATION_FILES);
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    return { mtimeMs: st.mtimeMs || 0, size: st.size || 0 };
+  } catch {
+    return null;
+  }
+}
 
-      for (const file of files) {
-        const fullPath = path.join(annDir, file);
-        let raw = '';
-        try {
-          const st = fs.lstatSync(fullPath);
-          if (!st.isFile() || st.isSymbolicLink() || st.size > MAX_ANNOTATION_BYTES) continue;
-          raw = fs.readFileSync(fullPath, 'utf8');
-        } catch {
-          continue;
+function buildDbEntryStamp(dbStat, walStat) {
+  const dbPart = `${dbStat.mtimeMs}:${dbStat.size}`;
+  const walPart = walStat ? `${walStat.mtimeMs}:${walStat.size}` : 'none';
+  return `${dbPart}|${walPart}`;
+}
+
+export function createHostWorkspaceScanner(appDataDir = getAntigravityDataDir(), {
+  maxDbPerPass = DEFAULT_MAX_DB_PER_PASS,
+  maxAnnotationsPerPass = DEFAULT_MAX_ANNOTATIONS_PER_PASS
+} = {}) {
+  const annIndex = new Map();
+  const dbIndex = new Map();
+
+  function scanPass() {
+    const found = new Map();
+    const conversationToWorkspace = {};
+    const scannedConversations = [];
+
+    const registerDir = (decoded, source) => {
+      if (!decoded) return '';
+      const key = normalizeWorkspaceKey(decoded);
+      if (!key) return '';
+      if (!isExistingDirectory(decoded)) return '';
+      if (!found.has(key)) {
+        found.set(key, {
+          workspaceKey: key,
+          workspacePath: path.resolve(decoded),
+          displayName: displayNameFromWorkspacePath(decoded) || key,
+          source
+        });
+      }
+      return key;
+    };
+
+    // 1. Incremental scan of read-only annotations/*.pbtxt|*.json
+    const annDir = path.join(appDataDir, 'annotations');
+    let totalAnnCount = 0;
+    try {
+      if (fs.statSync(annDir).isDirectory()) {
+        const currentAnnFiles = [];
+        const liveAnnSet = new Set();
+        for (const file of fs.readdirSync(annDir)) {
+          if (!file.endsWith('.pbtxt') && !file.endsWith('.json')) continue;
+          const fullPath = path.join(annDir, file);
+          const st = statFileStamp(fullPath);
+          if (!st || st.size > MAX_ANNOTATION_BYTES) continue;
+          liveAnnSet.add(file);
+          currentAnnFiles.push({ file, fullPath, stamp: `${st.mtimeMs}:${st.size}`, mtimeMs: st.mtimeMs });
         }
-        const cid = file.replace(/\.(?:pbtxt|json)$/i, '');
-        const matches = raw.match(FILE_URI_RE) || [];
-        for (const uri of matches) {
-          const key = registerDir(decodeFileUri(uri), 'host_annotations');
-          if (key && isValidConversationId(cid) && !conversationToWorkspace[cid]) {
-            conversationToWorkspace[cid] = key;
+        for (const oldFile of [...annIndex.keys()]) {
+          if (!liveAnnSet.has(oldFile)) annIndex.delete(oldFile);
+        }
+        currentAnnFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        totalAnnCount = currentAnnFiles.length;
+
+        let annBudget = maxAnnotationsPerPass;
+        for (const item of currentAnnFiles) {
+          const cached = annIndex.get(item.file);
+          if (cached && cached.stamp === item.stamp) continue;
+          if (annBudget <= 0) break;
+          annBudget--;
+          try {
+            const raw = fs.readFileSync(item.fullPath, 'utf8');
+            const cid = item.file.replace(/\.(?:pbtxt|json)$/i, '');
+            const uris = raw.match(FILE_URI_RE) || [];
+            const decodedPaths = uris.map((u) => decodeFileUri(u)).filter(Boolean);
+            annIndex.set(item.file, { stamp: item.stamp, cid, decodedPaths });
+          } catch {
+            annIndex.set(item.file, { stamp: item.stamp, cid: '', decodedPaths: [] });
           }
         }
-      }
-    }
-  } catch { /* annotations dir optional */ }
 
-  // 2. Scan recent conversations/*.db via zero-write temp staging
-  const convDir = path.join(appDataDir, 'conversations');
-  try {
-    if (fs.statSync(convDir).isDirectory()) {
-      const dbFiles = [];
-      for (const name of fs.readdirSync(convDir)) {
-        if (!name.endsWith('.db')) continue;
-        const cid = name.slice(0, -3);
-        if (!isValidConversationId(cid)) continue;
-        try {
-          const st = fs.lstatSync(path.join(convDir, name));
-          if (st.isFile() && !st.isSymbolicLink()) {
-            dbFiles.push({ cid, mtimeMs: st.mtimeMs || 0 });
+        for (const entry of annIndex.values()) {
+          for (const decoded of entry.decodedPaths) {
+            const key = registerDir(decoded, 'host_annotations');
+            if (key && isValidConversationId(entry.cid) && !conversationToWorkspace[entry.cid]) {
+              conversationToWorkspace[entry.cid] = key;
+            }
           }
-        } catch { /* skip */ }
+        }
+      } else {
+        annIndex.clear();
       }
-      dbFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    } catch {
+      annIndex.clear();
+    }
 
-      for (const entry of dbFiles.slice(0, maxDbScan)) {
-        const meta = readConversationDbMetadata(entry.cid, { appDataDir });
-        if (!meta.ok) continue;
-        const key = meta.workspacePath ? registerDir(meta.workspacePath, 'host_db') : '';
-        if (key) {
-          conversationToWorkspace[entry.cid] = key;
-          scannedConversations.push({
-            id: entry.cid,
-            title: entry.cid,
-            workspaceKey: key,
-            workspacePath: found.get(key)?.workspacePath || meta.workspacePath,
-            status: 1,
-            hasHistory: Boolean(meta.hasSteps),
-            lastGenError: meta.lastGenError || '',
-            lastModifiedMs: meta.updatedAtMs || entry.mtimeMs
+    // 2. Incremental scan of conversations/*.db (+ -wal change detection) via zero-write temp staging
+    const convDir = path.join(appDataDir, 'conversations');
+    let totalDbCount = 0;
+    try {
+      if (fs.statSync(convDir).isDirectory()) {
+        const dbFiles = [];
+        const liveCids = new Set();
+        for (const name of fs.readdirSync(convDir)) {
+          if (!name.endsWith('.db')) continue;
+          const cid = name.slice(0, -3);
+          if (!isValidConversationId(cid)) continue;
+          const fullDbPath = path.join(convDir, name);
+          const dbStat = statFileStamp(fullDbPath);
+          if (!dbStat) continue;
+          const walStat = statFileStamp(`${fullDbPath}-wal`);
+          const stamp = buildDbEntryStamp(dbStat, walStat);
+          const mtimeMs = Math.max(dbStat.mtimeMs, walStat?.mtimeMs || 0);
+          liveCids.add(cid);
+          dbFiles.push({ cid, stamp, mtimeMs });
+        }
+
+        for (const oldCid of [...dbIndex.keys()]) {
+          if (!liveCids.has(oldCid)) dbIndex.delete(oldCid);
+        }
+
+        dbFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        totalDbCount = dbFiles.length;
+
+        let dbBudget = maxDbPerPass;
+        for (const item of dbFiles) {
+          const cached = dbIndex.get(item.cid);
+          if (cached && cached.stamp === item.stamp) continue;
+          if (dbBudget <= 0) break;
+          dbBudget--;
+
+          const meta = readConversationDbMetadata(item.cid, { appDataDir });
+          dbIndex.set(item.cid, {
+            stamp: item.stamp,
+            ok: Boolean(meta.ok),
+            workspacePath: meta.ok ? (meta.workspacePath || '') : '',
+            hasSteps: Boolean(meta.ok && meta.hasSteps),
+            lastGenError: meta.ok ? (meta.lastGenError || '') : '',
+            updatedAtMs: (meta.ok && meta.updatedAtMs) ? meta.updatedAtMs : item.mtimeMs
           });
         }
-      }
-    }
-  } catch { /* conversations dir optional */ }
 
-  return {
-    workspaces: [...found.values()],
-    conversationToWorkspace,
-    scannedConversations
-  };
+        for (const [cid, entry] of dbIndex.entries()) {
+          if (!entry.ok || !entry.workspacePath) continue;
+          const key = registerDir(entry.workspacePath, 'host_db');
+          if (!key) continue;
+          conversationToWorkspace[cid] = key;
+          scannedConversations.push({
+            id: cid,
+            title: cid,
+            workspaceKey: key,
+            workspacePath: found.get(key)?.workspacePath || entry.workspacePath,
+            status: 1,
+            hasHistory: Boolean(entry.hasSteps),
+            lastGenError: entry.lastGenError || '',
+            lastModifiedMs: entry.updatedAtMs || 0
+          });
+        }
+      } else {
+        dbIndex.clear();
+      }
+    } catch {
+      dbIndex.clear();
+    }
+
+    const indexedDbCount = dbIndex.size;
+    const indexedAnnCount = annIndex.size;
+    const complete = indexedDbCount >= totalDbCount && indexedAnnCount >= totalAnnCount;
+
+    return {
+      workspaces: [...found.values()],
+      conversationToWorkspace,
+      scannedConversations,
+      scanCoverage: {
+        indexedDbCount,
+        totalDbCount,
+        indexedAnnCount,
+        totalAnnCount,
+        complete
+      }
+    };
+  }
+
+  function reset() {
+    annIndex.clear();
+    dbIndex.clear();
+  }
+
+  return { scanPass, reset };
+}
+
+export function scanLocalHostWorkspaces(appDataDir = getAntigravityDataDir(), {
+  maxDbScan = DEFAULT_MAX_DB_PER_PASS,
+  maxAnnotationsScan = DEFAULT_MAX_ANNOTATIONS_PER_PASS
+} = {}) {
+  return createHostWorkspaceScanner(appDataDir, {
+    maxDbPerPass: maxDbScan,
+    maxAnnotationsPerPass: maxAnnotationsScan
+  }).scanPass();
 }
 
 export function collectAllWorkspaces({ overrides = null, state = null, cdpDiscovered = [], hostScanned = [] } = {}) {

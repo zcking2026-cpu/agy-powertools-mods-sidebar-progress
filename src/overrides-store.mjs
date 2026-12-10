@@ -217,6 +217,16 @@ function persistMigratedOverrides(dataDir, overrides) {
   } catch { /* non-fatal; returned in-memory */ }
 }
 
+function tryReadBackup(bakPath, now, opts) {
+  const bakRaw = readFileWithTransientRetry(bakPath, opts);
+  if (bakRaw === null) return null;
+  try {
+    return hydrateOverrides(JSON.parse(bakRaw), now);
+  } catch {
+    return null;
+  }
+}
+
 export function readOverrides(dataDir = getPluginDataDir(), opts = {}) {
   const now = typeof opts.now === 'function' ? opts.now() : Date.now();
   const overridesPath = path.join(dataDir, 'overrides.json');
@@ -224,6 +234,11 @@ export function readOverrides(dataDir = getPluginDataDir(), opts = {}) {
 
   const raw = readFileWithTransientRetry(overridesPath, opts);
   if (raw === null) {
+    // Prefer a validated V2 backup before V1 migration or empty state
+    const recoveredBak = tryReadBackup(bakPath, now, opts);
+    if (recoveredBak) {
+      return recoveredBak;
+    }
     // One-way V1 migration from legacy state.json (read-only on state.json)
     if (opts.skipLegacyMigration !== true) {
       const legacyPath = path.join(dataDir, 'state.json');
@@ -248,13 +263,10 @@ export function readOverrides(dataDir = getPluginDataDir(), opts = {}) {
     if (err instanceof SyntaxError || err?.code === 'INVALID_SCHEMA') {
       quarantineCorruptFile(overridesPath, now);
       appendDiagnostic({ code: 'corrupt_overrides_quarantined', detail: err.message }, dataDir);
-      const bakRaw = readFileWithTransientRetry(bakPath, opts);
-      if (bakRaw !== null) {
-        try {
-          const recovered = hydrateOverrides(JSON.parse(bakRaw), now);
-          appendDiagnostic({ code: 'overrides_recovered_from_bak' }, dataDir);
-          return recovered;
-        } catch { /* fall through */ }
+      const recovered = tryReadBackup(bakPath, now, opts);
+      if (recovered) {
+        appendDiagnostic({ code: 'overrides_recovered_from_bak' }, dataDir);
+        return recovered;
       }
       return createEmptyOverrides(now);
     }
@@ -421,10 +433,6 @@ export function updateOverrides(mutator, opts = {}) {
         continue;
       }
 
-      if (beforeSig !== 'ENOENT') {
-        try { fs.copyFileSync(overridesPath, bakPath); } catch {}
-      }
-
       for (let r = 0; ; r++) {
         try {
           fs.renameSync(tmpPath, overridesPath);
@@ -439,9 +447,12 @@ export function updateOverrides(mutator, opts = {}) {
         }
       }
 
-      if (beforeSig === 'ENOENT') {
-        try { fs.copyFileSync(overridesPath, bakPath); } catch {}
-      }
+      // Atomically refresh .bak to match the newly committed primary without risking a partial backup
+      try {
+        const bakTmp = `${bakPath}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
+        fs.writeFileSync(bakTmp, serialized, 'utf8');
+        fs.renameSync(bakTmp, bakPath);
+      } catch {}
 
       return { state, result };
     } finally {

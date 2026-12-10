@@ -4,8 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 
 import { readConversationDbMetadata } from '../src/db-reader.mjs';
+import { normalizeWorkspaceKey } from '../src/paths.mjs';
 
 function encodeVarint(num) {
   const out = [];
@@ -47,8 +49,10 @@ test('readConversationDbMetadata reads WAL SQLite via isolated temp copy with ZE
     writerDb.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
     writerDb.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);');
 
-    // Keep an uncheckpointed write in WAL while writerDb remains open
-    const wsUri = 'file:///d:/Project/demo-wal';
+    // Keep an uncheckpointed write in WAL while writerDb remains open (portable across Windows & POSIX)
+    const wsDir = path.join(appDir, 'demo-wal');
+    fs.mkdirSync(wsDir, { recursive: true });
+    const wsUri = pathToFileURL(wsDir).href;
     const wsPayload = encodeLengthDelimited(1, Buffer.from(wsUri, 'utf8'));
     const metaBlob = encodeLengthDelimited(1, wsPayload);
     writerDb.prepare('INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)').run('main', metaBlob);
@@ -63,7 +67,7 @@ test('readConversationDbMetadata reads WAL SQLite via isolated temp copy with ZE
 
     assert.equal(meta.ok, true);
     assert.equal(meta.workspaceUri, wsUri);
-    assert.equal(meta.workspaceKey, 'd:/project/demo-wal');
+    assert.equal(meta.workspaceKey, normalizeWorkspaceKey(wsDir));
     assert.equal(meta.lastGenError, 'rate limit 429 error');
     assert.equal(meta.hasSteps, true);
     // CRITICAL INVARIANT: native conversations/ directory completely untouched

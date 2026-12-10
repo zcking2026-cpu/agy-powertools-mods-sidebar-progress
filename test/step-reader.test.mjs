@@ -200,3 +200,137 @@ test('task.md fallback respects mtime precedence and rejects invalid conversatio
     fs.rmSync(appDir, { recursive: true, force: true });
   }
 });
+
+test('older task.md does not discard cached native progress on budget_exhausted, and deep scan runs at most once per unchanged stamp', async () => {
+  const appDir = mkAppDir();
+  try {
+    const cid = 'conv-budget-md';
+    // Older task.md has 1/2
+    const taskPath = writeBrainFile(appDir, cid, 'task.md', '- [x] Old A\n- [ ] Old B\n');
+    const oldTime = new Date(Date.now() - 120_000);
+    fs.utimesSync(taskPath, oldTime, oldTime);
+
+    // Native chunk 0 has 3/5
+    writeBrainFile(
+      appDir,
+      cid,
+      '.system_generated/logs/chunks/transcript/00000000.jsonl',
+      JSON.stringify({
+        step_index: 1,
+        created_at: new Date().toISOString(),
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{
+          name: 'update_steps',
+          args: {
+            steps: [
+              { title: 'N1', status: 'done' },
+              { title: 'N2', status: 'done' },
+              { title: 'N3', status: 'done' },
+              { title: 'N4', status: 'in_progress' },
+              { title: 'N5', status: 'pending' }
+            ]
+          }
+        }]
+      }) + '\n'
+    );
+
+    const reader = createStepReader({ appDataDir: appDir, defaultMaxChunks: 2, deepMaxChunks: 4 });
+    const r0 = reader.readConversationSteps(cid);
+    assert.equal(r0.scanStatus, 'found');
+    assert.equal(r0.completedSteps, 3);
+    assert.equal(r0.totalSteps, 5);
+
+    // Add 3 noisy chunks -> exceeds defaultMaxChunks (2) but within deepMaxChunks (4)
+    for (let i = 1; i <= 3; i++) {
+      writeBrainFile(
+        appDir,
+        cid,
+        `.system_generated/logs/chunks/transcript/${String(i).padStart(8, '0')}.jsonl`,
+        JSON.stringify({ step_index: 10 + i, type: 'TOOL_RESULT', content: 'noise ' + i }) + '\n'
+      );
+    }
+
+    // Shallow scan hits budget: MUST preserve cached native 3/5 as stale and keep scanStatus=budget_exhausted (NOT replace with task.md 1/2!)
+    const rShallow = reader.readConversationSteps(cid);
+    assert.equal(rShallow.scanStatus, 'budget_exhausted');
+    assert.equal(rShallow.staleSteps, true);
+    assert.equal(rShallow.completedSteps, 3);
+    assert.equal(rShallow.totalSteps, 5);
+    assert.equal(rShallow.deepAttempted, false);
+
+    // Bounded deep continuation recovers chunk 00000000.jsonl
+    let deepCallbacks = 0;
+    const scheduled = reader.scheduleDeepScan(cid, () => { deepCallbacks++; });
+    assert.equal(scheduled, true);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(deepCallbacks, 1);
+    const rAfterDeep = reader.readConversationSteps(cid);
+    assert.equal(rAfterDeep.scanStatus, 'found');
+    assert.equal(rAfterDeep.staleSteps, false);
+    assert.equal(rAfterDeep.completedSteps, 3);
+    assert.equal(rAfterDeep.totalSteps, 5);
+
+    // Now push update_steps beyond EVEN deepMaxChunks (4) -> deep scan runs ONCE per unchanged stamp and does NOT loop
+    for (let i = 4; i <= 6; i++) {
+      writeBrainFile(
+        appDir,
+        cid,
+        `.system_generated/logs/chunks/transcript/${String(i).padStart(8, '0')}.jsonl`,
+        JSON.stringify({ step_index: 20 + i, type: 'TOOL_RESULT', content: 'deep noise ' + i }) + '\n'
+      );
+    }
+    const rBeyond = reader.readConversationSteps(cid);
+    assert.equal(rBeyond.scanStatus, 'budget_exhausted');
+    assert.equal(rBeyond.deepAttempted, false);
+
+    let loopCallbacks = 0;
+    assert.equal(reader.scheduleDeepScan(cid, () => { loopCallbacks++; }), true);
+    // Duplicate schedule while pending is suppressed
+    assert.equal(reader.scheduleDeepScan(cid, () => { loopCallbacks++; }), false);
+    await new Promise((r) => setImmediate(r));
+    // Result did not change (still budget_exhausted with cached 3/5), so callback is NOT fired in a loop
+    assert.equal(loopCallbacks, 0);
+    const rAfterDeepExhaust = reader.readConversationSteps(cid);
+    assert.equal(rAfterDeepExhaust.deepAttempted, true);
+    // Further scheduleDeepScan for the same unchanged stamp is strictly rejected
+    assert.equal(reader.scheduleDeepScan(cid, () => { loopCallbacks++; }), false);
+  } finally {
+    fs.rmSync(appDir, { recursive: true, force: true });
+  }
+});
+
+test('hasCompletionEvidence distinguishes final planner reply from user-only or tool-output transcripts', () => {
+  const appDir = mkAppDir();
+  try {
+    const cidIncomplete = 'conv-incomplete-tail';
+    writeBrainFile(
+      appDir,
+      cidIncomplete,
+      '.system_generated/logs/transcript.jsonl',
+      [
+        JSON.stringify({ step_index: 1, type: 'USER_REQUEST', content: 'Please check X' }),
+        JSON.stringify({ step_index: 2, type: 'TOOL_RESULT', content: 'partial output' })
+      ].join('\n') + '\n'
+    );
+    const reader = createStepReader({ appDataDir: appDir });
+    const resInc = reader.readConversationSteps(cidIncomplete);
+    assert.equal(resInc.scanStatus, 'confirmed_none');
+    assert.equal(resInc.hasCompletionEvidence, false);
+
+    const cidComplete = 'conv-complete-reply';
+    writeBrainFile(
+      appDir,
+      cidComplete,
+      '.system_generated/logs/transcript.jsonl',
+      [
+        JSON.stringify({ step_index: 1, type: 'USER_REQUEST', content: 'What is 2+2?' }),
+        JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', content: 'It is 4.' })
+      ].join('\n') + '\n'
+    );
+    const resDone = reader.readConversationSteps(cidComplete);
+    assert.equal(resDone.scanStatus, 'confirmed_none');
+    assert.equal(resDone.hasCompletionEvidence, true);
+  } finally {
+    fs.rmSync(appDir, { recursive: true, force: true });
+  }
+});

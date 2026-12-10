@@ -15,7 +15,7 @@ import {
 } from './overrides-store.mjs';
 import { createStepReader, normalizeNativeSteps } from './step-reader.mjs';
 import { createGitInspector } from './git-inspector.mjs';
-import { collectAllWorkspaces, scanLocalHostWorkspaces } from './workspace-inventory.mjs';
+import { collectAllWorkspaces, createHostWorkspaceScanner } from './workspace-inventory.mjs';
 import { buildSharedSnapshot } from './view-model.mjs';
 import { startAuxPaneServer } from './aux-pane-server.mjs';
 import { createCdpController } from './cdp-client.mjs';
@@ -40,8 +40,9 @@ export async function startSidecar(opts = {}) {
   const appDataDir = opts.appDataDir || getAntigravityDataDir();
   const gitInspector = createGitInspector();
   const stepReader = createStepReader({ appDataDir });
+  const hostScanner = createHostWorkspaceScanner(appDataDir);
 
-  let hostScanned = scanLocalHostWorkspaces(appDataDir);
+  let hostScanned = hostScanner.scanPass();
   const telemetryByTarget = new Map();
   const knownWorkspaceKeys = new Set();
   let watcher = null;
@@ -146,7 +147,7 @@ export async function startSidecar(opts = {}) {
       if (!conv.liveStepInfo) {
         const res = stepReader.readConversationSteps(conv.id);
         stepInfoByConversationId.set(conv.id, res);
-        if (res.scanStatus === 'budget_exhausted' && !stopped) {
+        if (res.scanStatus === 'budget_exhausted' && !res.deepAttempted && !stopped) {
           stepReader.scheduleDeepScan(conv.id, () => {
             if (!stopped) void cdp.pushNow(currentSnapshot);
           });
@@ -176,7 +177,8 @@ export async function startSidecar(opts = {}) {
       nativeConversationsByWorkspace,
       stepInfoByConversationId,
       gitByWorkspaceKey: gitInspector.getAllCached(),
-      cdpStatus: cdp.getStatus()
+      cdpStatus: cdp.getStatus(),
+      scanCoverage: hostScanned.scanCoverage
     });
   }
 
@@ -264,9 +266,9 @@ export async function startSidecar(opts = {}) {
       onAction: handleAction,
       onRefreshGit: (ws) => refreshGit(ws, true),
       onRescanInventory: async () => {
-        hostScanned = scanLocalHostWorkspaces(appDataDir);
+        hostScanned = hostScanner.scanPass();
         await refreshGit('', true);
-        return { ok: true, discovered: hostScanned.workspaces.length };
+        return { ok: true, discovered: hostScanned.workspaces.length, scanCoverage: hostScanned.scanCoverage };
       }
     });
   }
@@ -299,7 +301,7 @@ export async function startSidecar(opts = {}) {
 
   diskScanTimer = setInterval(() => {
     try {
-      hostScanned = scanLocalHostWorkspaces(appDataDir);
+      hostScanned = hostScanner.scanPass();
       void cdp.pushNow(currentSnapshot);
     } catch (err) {
       appendDiagnostic({ code: 'disk_scan_error', detail: err?.message || String(err) }, dataDir);
