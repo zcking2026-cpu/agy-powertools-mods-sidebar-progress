@@ -26,8 +26,9 @@ import { buildSharedSnapshot } from '../src/view-model.mjs';
 import { mergeTelemetryAndDiskState, startSidecar } from '../src/sidecar-main.mjs';
 
 class MockElement {
-  constructor(tag, doc) {
+  constructor(tag, doc, namespaceURI = 'http://www.w3.org/1999/xhtml') {
     this.tagName = String(tag).toUpperCase();
+    this.namespaceURI = namespaceURI;
     this.doc = doc;
     this.attrs = new Map();
     this.children = [];
@@ -35,6 +36,19 @@ class MockElement {
     this.listeners = new Map();
     this.style = {};
     this._textContent = '';
+  }
+  get parentElement() {
+    return this.parentNode;
+  }
+  get className() {
+    const cls = this.getAttribute('class') || '';
+    if (this.namespaceURI === 'http://www.w3.org/2000/svg') {
+      return { baseVal: cls };
+    }
+    return cls;
+  }
+  set className(val) {
+    this.setAttribute('class', String(val ?? ''));
   }
   get textContent() {
     if (this.children.length === 0) return this._textContent;
@@ -49,12 +63,33 @@ class MockElement {
   }
   setAttribute(k, v) { this.attrs.set(String(k), String(v)); }
   getAttribute(k) { return this.attrs.has(String(k)) ? this.attrs.get(String(k)) : null; }
+  hasAttribute(k) { return this.attrs.has(String(k)); }
   removeAttribute(k) { this.attrs.delete(String(k)); }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
   appendChild(child) {
+    if (child.parentNode) child.parentNode.removeChild(child);
     child.parentNode = this;
     this.children.push(child);
     this.doc?._notifyMutation?.({ type: 'childList', target: this, addedNodes: [child], removedNodes: [] });
     return child;
+  }
+  insertBefore(newNode, refNode) {
+    if (!refNode) return this.appendChild(newNode);
+    const idx = this.children.indexOf(refNode);
+    if (idx === -1) return this.appendChild(newNode);
+    if (newNode.parentNode) newNode.parentNode.removeChild(newNode);
+    newNode.parentNode = this;
+    const insertIdx = this.children.indexOf(refNode);
+    this.children.splice(insertIdx === -1 ? this.children.length : insertIdx, 0, newNode);
+    this.doc?._notifyMutation?.({ type: 'childList', target: this, addedNodes: [newNode], removedNodes: [] });
+    return newNode;
   }
   get firstChild() {
     return this.children[0] || null;
@@ -96,7 +131,10 @@ class MockElement {
     for (const fn of [...(this.listeners.get(type) || [])]) fn(event);
   }
   getBoundingClientRect() { return { left: 0, right: 240, top: 40, bottom: 64 }; }
-  matches(sel) {
+  _matchesSingle(part) {
+    const sel = part.trim();
+    if (!sel) return false;
+    if (sel === '*') return this.tagName !== '#TEXT';
     if (sel.startsWith('[') && sel.endsWith(']')) {
       const inner = sel.slice(1, -1);
       const eq = inner.indexOf('=');
@@ -109,10 +147,19 @@ class MockElement {
       const cls = String(this.getAttribute('class') || '').split(/\s+/);
       return cls.includes(sel.slice(1));
     }
-    if (sel.startsWith('a[href^="/c/"]')) {
+    if (sel === 'a[href^="/c/"]') {
       return this.tagName === 'A' && String(this.getAttribute('href') || '').startsWith('/c/');
     }
+    if (sel === 'a[href]') {
+      return this.tagName === 'A' && this.attrs.has('href');
+    }
     return this.tagName.toLowerCase() === sel.toLowerCase();
+  }
+  matches(sel) {
+    if (sel.includes(',')) {
+      return sel.split(',').some((p) => this._matchesSingle(p));
+    }
+    return this._matchesSingle(sel);
   }
   querySelectorAll(sel) {
     const out = [];
@@ -137,6 +184,7 @@ class MockDocument {
     this.listeners = new Map();
   }
   createElement(tag) { return new MockElement(tag, this); }
+  createElementNS(ns, tag) { return new MockElement(tag, this, ns); }
   createTextNode(text) {
     const n = new MockElement('#text', this);
     n.textContent = text;
@@ -293,19 +341,117 @@ test('CDP dual-world boundaries: telemetry rejects mutations, action requires ta
   assert.equal(resolved.has('h-unknown'), false);
 });
 
-test('sidebar-renderer enforces event.isTrusted === true and renders V2 project/task badges safely without innerHTML', () => {
+test('sidebar-renderer applies color-layered rows, non-destructive SVG icon replacement, compact triggers, and trusted popovers without innerHTML', () => {
   const doc = new MockDocument();
-  const h1 = doc.createElement('div');
+
+  // Realistic project-header-container + button project-header with chevron SVG, folder SVG, title, and action button SVG
+  const h1Container = doc.createElement('div');
+  h1Container.setAttribute('data-testid', 'project-header-container');
+  const h1 = doc.createElement('button');
   h1.setAttribute('data-testid', 'project-header');
   h1.setAttribute('data-ptmod-sp-hid', 'h1');
-  doc.body.appendChild(h1);
+  const chevronSvg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  chevronSvg.setAttribute('class', 'native-chevron');
+  const folderSvg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  folderSvg.setAttribute('class', 'native-folder');
+  const h1Title = doc.createElement('span');
+  h1Title.textContent = 'demo';
+  const plusBtn = doc.createElement('button');
+  const plusSvg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  plusSvg.setAttribute('class', 'native-plus');
+  plusBtn.appendChild(plusSvg);
+  h1.appendChild(chevronSvg);
+  h1.appendChild(folderSvg);
+  h1.appendChild(h1Title);
+  h1Container.appendChild(h1);
+  h1Container.appendChild(plusBtn);
+  doc.body.appendChild(h1Container);
 
+  // Second header with 1 leading folder SVG, title, trailing non-interactive SVG (must NOT be hidden), and internal action button SVG
+  const h2 = doc.createElement('div');
+  h2.setAttribute('data-testid', 'project-header');
+  h2.setAttribute('data-ptmod-sp-hid', 'h2');
+  const h2SingleSvg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const h2Title = doc.createElement('span');
+  h2Title.textContent = 'clean-repo';
+  const h2TrailingSvg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  h2TrailingSvg.setAttribute('class', 'native-trailing-indicator');
+  const h2ActionBtn = doc.createElement('button');
+  const h2ActionSvg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  h2ActionBtn.appendChild(h2ActionSvg);
+  h2.appendChild(h2SingleSvg);
+  h2.appendChild(h2Title);
+  h2.appendChild(h2TrailingSvg);
+  h2.appendChild(h2ActionBtn);
+  doc.body.appendChild(h2);
+
+  // Child row 1 (crashed 3/7): native leading SVG, trailing non-interactive SVG inside link (must stay visible),
+  // native 4-dot SVG spinner, empty-marker Powertools root, management-page node, and spinner wrapper enclosing protected UI
   const row1 = doc.createElement('div');
   row1.setAttribute('class', 'agy-sidebar-row');
   const link1 = doc.createElement('a');
   link1.setAttribute('href', '/c/conv-crash');
+  const row1NativeSvg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  row1NativeSvg.setAttribute('class', 'native-chat-icon');
+  const link1Title = doc.createElement('span');
+  link1Title.textContent = '调试注入';
+  const link1TrailingSvg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  link1TrailingSvg.setAttribute('class', 'native-trailing-pin');
+  link1.appendChild(row1NativeSvg);
+  link1.appendChild(link1Title);
+  link1.appendChild(link1TrailingSvg);
+  const nativeSvgSpinner = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  for (let i = 0; i < 4; i++) nativeSvgSpinner.appendChild(doc.createElementNS('http://www.w3.org/2000/svg', 'circle'));
+  const ptRoot = doc.createElement('span');
+  ptRoot.setAttribute('data-agy-powertools-root', '');
+  const ptInnerSvg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  for (let i = 0; i < 4; i++) ptInnerSvg.appendChild(doc.createElementNS('http://www.w3.org/2000/svg', 'circle'));
+  ptRoot.appendChild(ptInnerSvg);
+  const mgmtNode = doc.createElement('div');
+  mgmtNode.setAttribute('data-agy-management-page', '');
+  mgmtNode.setAttribute('class', 'status-spinner');
+  const enclosingSpinner = doc.createElement('div');
+  enclosingSpinner.setAttribute('class', 'status-spinner');
+  const enclosedPt = doc.createElement('span');
+  enclosedPt.setAttribute('data-agy-powertools-root', '');
+  enclosingSpinner.appendChild(enclosedPt);
   row1.appendChild(link1);
+  row1.appendChild(nativeSvgSpinner);
+  row1.appendChild(ptRoot);
+  row1.appendChild(mgmtNode);
+  row1.appendChild(enclosingSpinner);
   doc.body.appendChild(row1);
+
+  // Child row 2 (completed): native 2x2 HTML dot-grid spinner, no step count shown
+  const row2 = doc.createElement('div');
+  row2.setAttribute('class', 'agy-sidebar-row');
+  const link2 = doc.createElement('a');
+  link2.setAttribute('href', '/c/conv-done');
+  const link2Title = doc.createElement('span');
+  link2Title.textContent = '已完成任务';
+  link2.appendChild(link2Title);
+  const dotGridSpinner = doc.createElement('div');
+  for (let i = 0; i < 4; i++) dotGridSpinner.appendChild(doc.createElement('span'));
+  row2.appendChild(link2);
+  row2.appendChild(dotGridSpinner);
+  doc.body.appendChild(row2);
+
+  // Child row 3 (running): leading SVG wrapped inside a recognized status-spinner wrapper (F-003)
+  const row3 = doc.createElement('div');
+  row3.setAttribute('class', 'agy-sidebar-row');
+  const link3 = doc.createElement('a');
+  link3.setAttribute('href', '/c/conv-wrapped');
+  const wrappedSpinner = doc.createElement('span');
+  wrappedSpinner.setAttribute('class', 'status-spinner');
+  const wrappedSvg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  for (let i = 0; i < 4; i++) wrappedSvg.appendChild(doc.createElementNS('http://www.w3.org/2000/svg', 'circle'));
+  wrappedSpinner.appendChild(wrappedSvg);
+  const link3Title = doc.createElement('span');
+  link3Title.textContent = '运行中任务';
+  link3.appendChild(wrappedSpinner);
+  link3.appendChild(link3Title);
+  row3.appendChild(link3);
+  doc.body.appendChild(row3);
 
   const sent = [];
   const fakeGlobal = {};
@@ -315,20 +461,38 @@ test('sidebar-renderer enforces event.isTrusted === true and renders V2 project/
     heartbeatTtlMs: 60_000
   });
 
-  renderer.applySnapshot({
+  const baseSnap = {
     mappingRevision: 3,
-    settings: { showConversationBadges: true },
+    settings: { showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: true },
     headersByHid: {
       h1: {
         workspaceKey: 'd:/p/a',
         workspacePath: 'D:\\p\\a',
         displayName: 'demo',
+        totalVisibleTasks: 3,
         completedTaskCount: 2,
         remainingTaskCount: 1,
         unknownTaskCount: 0,
         headlineStatus: 'crashed',
         progressBadge: { visible: true, tone: 'error', icon: '✕', text: '✕ 完2 差1 · 3/7' },
-        git: { badgeText: 'GH ↑2', badgeTone: 'primary', branch: 'main' },
+        compactProgress: { visible: true, tone: 'error', text: '2/3', dotTone: 'error' },
+        git: { state: 'ahead', ahead: 2, badgeText: 'GH ↑2', badgeTone: 'primary', branch: 'main' },
+        compactGit: { visible: true, tone: 'primary', iconKind: 'branch', text: '↑2' },
+        tasks: []
+      },
+      h2: {
+        workspaceKey: 'd:/p/b',
+        workspacePath: 'D:\\p\\b',
+        displayName: 'clean-repo',
+        totalVisibleTasks: 2,
+        completedTaskCount: 2,
+        remainingTaskCount: 0,
+        unknownTaskCount: 0,
+        headlineStatus: 'completed',
+        progressBadge: { visible: true, tone: 'success', icon: '✓', text: '✓ 完2' },
+        compactProgress: { visible: true, tone: 'success', text: '✓', dotTone: 'success' },
+        git: { state: 'no_github_remote', badgeText: '未绑GH', badgeTone: 'muted', branch: '' },
+        compactGit: { visible: true, tone: 'muted', iconKind: 'muted', text: '' },
         tasks: []
       }
     },
@@ -342,24 +506,110 @@ test('sidebar-renderer enforces event.isTrusted === true and renders V2 project/
         completedSteps: 3,
         totalSteps: 7,
         remainingSteps: 4,
-        badge: { visible: true, tone: 'error', icon: '✕', text: '✕ 异常 3/7' }
+        badge: { visible: true, tone: 'error', icon: '✕', text: '✕ 异常 3/7' },
+        compactStep: { visible: true, tone: 'error', text: '3/7' }
+      },
+      'conv-done': {
+        conversationId: 'conv-done',
+        taskKey: 'conv-done',
+        workspaceKey: 'd:/p/a',
+        title: '已完成任务',
+        effectiveStatus: 'completed',
+        completedSteps: 5,
+        totalSteps: 5,
+        remainingSteps: 0,
+        badge: { visible: true, tone: 'success', icon: '✓', text: '✓' },
+        compactStep: { visible: false, tone: 'muted', text: '' }
+      },
+      'conv-wrapped': {
+        conversationId: 'conv-wrapped',
+        taskKey: 'conv-wrapped',
+        workspaceKey: 'd:/p/a',
+        title: '运行中任务',
+        effectiveStatus: 'running',
+        isLive: true,
+        completedSteps: 0,
+        totalSteps: 0,
+        remainingSteps: 0,
+        badge: { visible: true, tone: 'primary', icon: '●', text: '● 运行中' },
+        compactStep: { visible: false, tone: 'muted', text: '' }
       }
     }
-  });
+  };
 
-  assert.match(h1.textContent, /✕ 完2 差1 · 3\/7/);
-  assert.match(h1.textContent, /GH ↑2/);
-  assert.match(row1.textContent, /✕ 异常 3\/7/);
+  renderer.applySnapshot(baseSnap);
 
-  // Untrusted synthetic click on pill must NOT open popover or send action
-  const pill = h1.querySelector('.ptmod-sp-pill');
-  pill.dispatch('click', { isTrusted: false });
+  // Project directory unified tint & non-destructive folder SVG replacement
+  assert.equal(h1Container.getAttribute('data-ptmod-sp-project-row'), 'true');
+  assert.equal(h1Container.getAttribute('data-ptmod-sp-project-tone'), 'error');
+  assert.equal(chevronSvg.getAttribute('data-ptmod-sp-native-icon'), null);
+  assert.equal(folderSvg.getAttribute('data-ptmod-sp-native-icon'), 'hidden');
+  assert.equal(folderSvg.parentNode, h1);
+  assert.equal(plusSvg.getAttribute('data-ptmod-sp-native-icon'), null);
+
+  const customFolderSlot = h1.querySelector('.ptmod-sp-folder-slot');
+  assert.ok(customFolderSlot);
+  assert.equal(customFolderSlot.getAttribute('data-agy-ext-root'), 'agy-powertools-mods-sidebar-progress');
+  const customFolderSvg = customFolderSlot.querySelector('svg');
+  assert.ok(customFolderSvg);
+  assert.equal(customFolderSvg.namespaceURI, 'http://www.w3.org/2000/svg');
+
+  // Single leading SVG header replaces ONLY the leading SVG, leaving trailing non-interactive SVG and button SVG visible (F-001)
+  assert.equal(h2.getAttribute('data-ptmod-sp-project-row'), 'true');
+  assert.equal(h2SingleSvg.getAttribute('data-ptmod-sp-native-icon'), 'hidden');
+  assert.equal(h2TrailingSvg.getAttribute('data-ptmod-sp-native-icon'), null);
+  assert.equal(h2ActionSvg.getAttribute('data-ptmod-sp-native-icon'), null);
+
+  // Muted Git state renders a single subtle muted dot circle (no branch paths) (F-006)
+  const h2GitSvg = h2.querySelector('.ptmod-sp-git-item').querySelector('svg');
+  assert.equal(h2GitSvg.querySelectorAll('circle').length, 1);
+  assert.equal(h2GitSvg.querySelectorAll('path').length, 0);
+
+  // Borderless compact counters on project headers (no bulky Chinese text capsules inline)
+  assert.match(h1.textContent, /2\/3/);
+  assert.match(h1.textContent, /↑2/);
+  assert.equal(h1.textContent.includes('完2 差1'), false);
+  assert.equal(h1.textContent.includes('GH '), false);
+
+  // Child row 1: status tint, ONLY leading native icon & spinner hidden, trailing link SVG + empty-attr Powertools + management-page + enclosing wrapper stay visible (F-001, F-002)
+  assert.equal(row1.getAttribute('data-ptmod-sp-task-status'), 'crashed');
+  assert.equal(row1NativeSvg.getAttribute('data-ptmod-sp-native-icon'), 'hidden');
+  assert.equal(link1TrailingSvg.getAttribute('data-ptmod-sp-native-icon'), null);
+  assert.equal(nativeSvgSpinner.getAttribute('data-ptmod-sp-native-icon'), 'hidden');
+  assert.equal(ptRoot.getAttribute('data-ptmod-sp-native-icon'), null);
+  assert.equal(ptInnerSvg.getAttribute('data-ptmod-sp-native-icon'), null);
+  assert.equal(mgmtNode.getAttribute('data-ptmod-sp-native-icon'), null);
+  assert.equal(enclosingSpinner.getAttribute('data-ptmod-sp-native-icon'), null);
+  const taskIcon1 = link1.querySelector('.ptmod-sp-task-icon');
+  assert.ok(taskIcon1);
+  assert.equal(taskIcon1.querySelector('svg').namespaceURI, 'http://www.w3.org/2000/svg');
+  assert.equal(row1.textContent, '调试注入3/7');
+
+  // Child row 2: completed tint, 2x2 HTML spinner hidden, NO extra text on completed row
+  assert.equal(row2.getAttribute('data-ptmod-sp-task-status'), 'completed');
+  assert.equal(dotGridSpinner.getAttribute('data-ptmod-sp-native-icon'), 'hidden');
+  assert.equal(row2.textContent, '已完成任务');
+
+  // Child row 3: leading SVG inside hidden spinner wrapper mounts custom 14px status icon OUTSIDE the hidden wrapper directly in link3 (F-003)
+  assert.equal(row3.getAttribute('data-ptmod-sp-task-status'), 'running');
+  assert.equal(wrappedSpinner.getAttribute('data-ptmod-sp-native-icon'), 'hidden');
+  const taskIcon3 = link3.querySelector('.ptmod-sp-task-icon');
+  assert.ok(taskIcon3);
+  assert.equal(taskIcon3.parentNode, link3);
+  assert.equal(taskIcon3.closest('[data-ptmod-sp-native-icon="hidden"]'), null);
+  assert.equal(wrappedSpinner.contains(taskIcon3), false);
+
+  // Untrusted synthetic click on compact trigger must NOT open popover or send action
+  const trigger = h1.querySelector('.ptmod-sp-trigger');
+  assert.ok(trigger);
+  trigger.dispatch('click', { isTrusted: false });
   assert.equal(doc.body.querySelectorAll('.ptmod-sp-float').length, 0);
 
-  // Trusted click opens popover, then untrusted click on action button is ignored
-  pill.dispatch('click', { isTrusted: true });
+  // Trusted click opens popover with full Chinese summary, then untrusted click on action button is ignored
+  trigger.dispatch('click', { isTrusted: true });
   const floatEl = doc.body.querySelector('.ptmod-sp-float');
   assert.ok(floatEl);
+  assert.match(floatEl.textContent, /已完成 2 个 · 还差 1 个/);
   const doneBtn = floatEl.querySelectorAll('button')[0];
   doneBtn.dispatch('click', { isTrusted: false });
   assert.equal(sent.length, 0);
@@ -372,20 +622,34 @@ test('sidebar-renderer enforces event.isTrusted === true and renders V2 project/
   assert.equal(sent[0].expectedWorkspaceKey, 'd:/p/a');
   assert.equal(sent[0].mappingRevision, 3);
 
+  // Trusted click on child row trigger opens task popover and dispatches bound task action
+  const rowTrigger = row1.querySelector('.ptmod-sp-trigger');
+  assert.ok(rowTrigger);
+  rowTrigger.dispatch('click', { isTrusted: true });
+  const taskFloat = doc.body.querySelector('.ptmod-sp-float');
+  assert.ok(taskFloat);
+  taskFloat.querySelectorAll('button')[0].dispatch('click', { isTrusted: true });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].type, 'set_task_override');
+  assert.equal(sent[1].conversationId, 'conv-crash');
+  assert.equal(sent[1].expectedWorkspaceKey, 'd:/p/a');
+
   // Reopen popover for project A, then remap h1 -> project B: popover MUST auto-close (F-001)
-  h1.querySelector('.ptmod-sp-pill').dispatch('click', { isTrusted: true });
+  h1.querySelector('.ptmod-sp-trigger').dispatch('click', { isTrusted: true });
   assert.equal(doc.body.querySelectorAll('.ptmod-sp-float').length, 1);
   renderer.applySnapshot({
+    ...baseSnap,
     mappingRevision: 4,
-    settings: { showConversationBadges: true },
     headersByHid: {
       h1: {
-        workspaceKey: 'd:/p/b',
-        workspacePath: 'D:\\p\\b',
+        workspaceKey: 'd:/p/other',
+        workspacePath: 'D:\\p\\other',
         displayName: 'other',
         headlineStatus: 'completed',
         progressBadge: { visible: true, tone: 'success', icon: '✓', text: '✓ 完1' },
-        git: { badgeText: 'GH ✓', badgeTone: 'success' },
+        compactProgress: { visible: true, tone: 'success', text: '✓', dotTone: 'success' },
+        git: { state: 'synced', badgeText: 'GH ✓', badgeTone: 'success' },
+        compactGit: { visible: true, tone: 'success', iconKind: 'check', text: '' },
         tasks: []
       }
     },
@@ -393,7 +657,82 @@ test('sidebar-renderer enforces event.isTrusted === true and renders V2 project/
   });
   assert.equal(doc.body.querySelectorAll('.ptmod-sp-float').length, 0);
 
+  // Toggling tintSidebarRows: false removes tint attrs while keeping icon replacement active
+  renderer.applySnapshot({
+    ...baseSnap,
+    settings: { showConversationBadges: true, tintSidebarRows: false, replaceNativeIcons: true }
+  });
+  assert.equal(h1Container.getAttribute('data-ptmod-sp-project-row'), null);
+  assert.equal(row1.getAttribute('data-ptmod-sp-task-status'), null);
+  assert.equal(folderSvg.getAttribute('data-ptmod-sp-native-icon'), 'hidden');
+  assert.equal(row1NativeSvg.getAttribute('data-ptmod-sp-native-icon'), 'hidden');
+
+  // Toggling replaceNativeIcons: false restores all native icons while keeping row tints
+  renderer.applySnapshot({
+    ...baseSnap,
+    settings: { showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: false }
+  });
+  assert.equal(h1Container.getAttribute('data-ptmod-sp-project-row'), 'true');
+  assert.equal(row1.getAttribute('data-ptmod-sp-task-status'), 'crashed');
+  assert.equal(folderSvg.getAttribute('data-ptmod-sp-native-icon'), null);
+  assert.equal(row1NativeSvg.getAttribute('data-ptmod-sp-native-icon'), null);
+  assert.equal(nativeSvgSpinner.getAttribute('data-ptmod-sp-native-icon'), null);
+  assert.equal(h1.querySelector('.ptmod-sp-folder-slot'), null);
+  assert.equal(link1.querySelector('.ptmod-sp-task-icon'), null);
+
+  // Toggling showConversationBadges: false restores child rows completely while keeping project headers intact
+  renderer.applySnapshot({
+    ...baseSnap,
+    settings: { showConversationBadges: false, tintSidebarRows: true, replaceNativeIcons: true }
+  });
+  assert.equal(h1Container.getAttribute('data-ptmod-sp-project-row'), 'true');
+  assert.equal(row1.getAttribute('data-ptmod-sp-task-status'), null);
+  assert.equal(row1NativeSvg.getAttribute('data-ptmod-sp-native-icon'), null);
+  assert.equal(nativeSvgSpinner.getAttribute('data-ptmod-sp-native-icon'), null);
+  assert.equal(link1.querySelector('.ptmod-sp-task-icon'), null);
+
+  // Re-enable all, detach row1 before dispose(), then reattach to prove detached decorated rows are ALSO restored cleanly (F-004)
+  renderer.applySnapshot(baseSnap);
+  assert.equal(row1.getAttribute('data-ptmod-sp-task-status'), 'crashed');
+  row1.remove();
   renderer.dispose();
+  doc.body.appendChild(row1);
+  assert.equal(row1.getAttribute('data-ptmod-sp-task-status'), null);
+  assert.equal(row1NativeSvg.getAttribute('data-ptmod-sp-native-icon'), null);
+  assert.equal(nativeSvgSpinner.getAttribute('data-ptmod-sp-native-icon'), null);
+  assert.equal(row1.querySelectorAll('[data-agy-ext-root="agy-powertools-mods-sidebar-progress"]').length, 0);
+  assert.equal(doc.getElementById('ptmod-sp-style'), null);
+  assert.equal(doc.querySelectorAll('[data-agy-ext-root="agy-powertools-mods-sidebar-progress"]').length, 0);
+  assert.equal(doc.querySelectorAll('[data-ptmod-sp-native-icon]').length, 0);
+  assert.equal(doc.querySelectorAll('[data-ptmod-sp-project-row]').length, 0);
+  assert.equal(doc.querySelectorAll('[data-ptmod-sp-project-tone]').length, 0);
+  assert.equal(doc.querySelectorAll('[data-ptmod-sp-task-status]').length, 0);
+  assert.equal(doc.querySelectorAll('[data-ptmod-sp-hid]').length, 0);
+
+  // Verify CDP Isolated-World inline transform of src/sidebar-renderer.js parses and executes cleanly in VM
+  const rendererSrc = fs.readFileSync(new URL('../src/sidebar-renderer.js', import.meta.url), 'utf8')
+    .replace(/^export\s+function\s+/gm, 'function ');
+  const isoDoc = new MockDocument();
+  const isoSandbox = {
+    document: isoDoc,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Object,
+    Array,
+    Set,
+    decodeURIComponent
+  };
+  isoSandbox.globalThis = isoSandbox;
+  vm.runInNewContext(`(() => { ${rendererSrc}\n globalThis.__isoRenderer = createSidebarRenderer(document, { globalObj: globalThis, heartbeatTtlMs: 60000 }); })();`, isoSandbox);
+  assert.equal(typeof isoSandbox.__isoRenderer.applySnapshot, 'function');
+  isoSandbox.__isoRenderer.dispose();
 });
 
 test('sidebar-renderer auto-disposes after heartbeat TTL even with an active MutationObserver and host repaints (F-004)', async () => {
@@ -455,7 +794,9 @@ test('sidebar-renderer auto-disposes after heartbeat TTL even with an active Mut
   });
   const beatAfterSnapshot = renderer.getState().lastHeartbeatMs;
   assert.ok(doc.getElementById('ptmod-sp-style'));
-  assert.equal(h1.querySelectorAll('[data-agy-ext-root="agy-powertools-mods-sidebar-progress"]').length, 1);
+  assert.ok(h1.querySelectorAll('[data-agy-ext-root="agy-powertools-mods-sidebar-progress"]').length >= 1);
+  assert.equal(h1.getAttribute('data-ptmod-sp-project-row'), 'true');
+  assert.equal(row1.getAttribute('data-ptmod-sp-task-status'), 'running');
 
   // Simulate an external host sidebar DOM mutation at 40ms -> triggers 80ms debounced renderDOM(), MUST NOT renew heartbeat
   await new Promise((r) => setTimeout(r, 40));
@@ -471,6 +812,8 @@ test('sidebar-renderer auto-disposes after heartbeat TTL even with an active Mut
   assert.equal(h1.querySelectorAll('[data-agy-ext-root="agy-powertools-mods-sidebar-progress"]').length, 0);
   assert.equal(row1.querySelectorAll('[data-agy-ext-root="agy-powertools-mods-sidebar-progress"]').length, 0);
   assert.equal(h1.getAttribute('data-ptmod-sp-hid'), null);
+  assert.equal(h1.getAttribute('data-ptmod-sp-project-row'), null);
+  assert.equal(row1.getAttribute('data-ptmod-sp-task-status'), null);
 });
 
 test('CDP discovery rejects redirects and non-loopback/unexpected debugger WebSocket URLs (F-002)', async () => {
@@ -663,9 +1006,11 @@ test('Aux Pane server enforces constant-time token auth and supports no-CDP work
     assert.equal(snap2.projects.length, 1);
     assert.equal(snap2.projects[0].workspacePath, path.resolve(wsDir));
 
-    // Aux HTML & client script omit Stop-hook checkbox
+    // Aux HTML & client script omit Stop-hook checkbox and include clean theme toggles
     const clientJs = await (await fetch(`${srv.url}/aux-client.js`)).text();
     assert.equal(clientJs.includes('enforceStopCheckpoint'), false);
+    assert.equal(clientJs.includes('tintSidebarRows'), true);
+    assert.equal(clientJs.includes('replaceNativeIcons'), true);
 
     // F-009: Execute Aux client UI against the live HTTP server to verify setting AND clearing a task override via rendered controls
     const setTaskRes = await fetch(`${srv.url}/api/action`, {
@@ -688,6 +1033,7 @@ test('Aux Pane server enforces constant-time token auth and supports no-CDP work
     auxDoc.body.appendChild(appDiv);
     const auxActionsSent = [];
     let taskHasOverride = true;
+    const auxSettings = { showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: true };
     const auxSandbox = {
       document: auxDoc,
       location: { search: `?token=${token}` },
@@ -699,6 +1045,7 @@ test('Aux Pane server enforces constant-time token auth and supports no-CDP work
           const body = JSON.parse(init.body || '{}');
           auxActionsSent.push(body);
           if (body.type === 'clear_task_override') taskHasOverride = false;
+          if (body.type === 'update_settings' && body.settings) Object.assign(auxSettings, body.settings);
           return { ok: true, status: 200, json: async () => ({ ok: true }) };
         }
         return {
@@ -707,7 +1054,7 @@ test('Aux Pane server enforces constant-time token auth and supports no-CDP work
           json: async () => ({
             cdpStatus: { connected: false },
             noCdpNotice: '',
-            settings: { showConversationBadges: true },
+            settings: { ...auxSettings },
             projects: [{
               workspaceKey: 'd:/aux/demo',
               workspacePath: wsDir,
@@ -746,6 +1093,26 @@ test('Aux Pane server enforces constant-time token auth and supports no-CDP work
     assert.equal(auxActionsSent[0].type, 'clear_task_override');
     assert.equal(auxActionsSent[0].conversationId, 'conv-aux-ui');
     assert.equal(appDiv.querySelectorAll('button').some((b) => b.textContent === '恢复自动'), false);
+
+    // F-005: Verify rendered Aux Pane checkboxes reflect settings and dispatch single-setting update_settings payloads
+    const checkboxes = appDiv.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'checkbox');
+    assert.equal(checkboxes.length, 3);
+    assert.equal(checkboxes[0].getAttribute('checked'), 'checked');
+    assert.equal(checkboxes[1].getAttribute('checked'), 'checked');
+    assert.equal(checkboxes[2].getAttribute('checked'), 'checked');
+
+    checkboxes[1].dispatch('change', { target: { checked: false } });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(auxActionsSent[1], { type: 'update_settings', settings: { tintSidebarRows: false } });
+    const refreshedCheckboxes1 = appDiv.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'checkbox');
+    assert.equal(refreshedCheckboxes1[1].getAttribute('checked'), null);
+    assert.equal(refreshedCheckboxes1[2].getAttribute('checked'), 'checked');
+
+    refreshedCheckboxes1[2].dispatch('change', { target: { checked: false } });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(auxActionsSent[2], { type: 'update_settings', settings: { replaceNativeIcons: false } });
+    const refreshedCheckboxes2 = appDiv.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'checkbox');
+    assert.equal(refreshedCheckboxes2[2].getAttribute('checked'), null);
 
     // F-015: Malformed request target returns HTTP 400 without crashing the server, and subsequent authenticated snapshot succeeds
     const rawResp = await new Promise((resolve, reject) => {

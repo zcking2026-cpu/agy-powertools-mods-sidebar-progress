@@ -102,6 +102,88 @@ export function formatProjectBadge(agg) {
   };
 }
 
+export function formatCompactProjectMeta(agg) {
+  if (!agg) return { visible: false, tone: 'muted', text: '', dotTone: 'muted' };
+
+  if (agg.projectOverrideActive && agg.projectOverride?.status === 'completed') {
+    return { visible: true, tone: 'success', text: '✓', dotTone: 'success' };
+  }
+
+  if (agg.projectOverrideActive && agg.projectOverride?.status && agg.projectOverride.status !== 'idle') {
+    const meta = getStatusMeta(agg.projectOverride.status);
+    const text = agg.totalVisibleTasks > 0 ? `${agg.completedTaskCount}/${agg.totalVisibleTasks}` : meta.icon;
+    return { visible: true, tone: meta.tone, text, dotTone: meta.tone };
+  }
+
+  if (agg.totalVisibleTasks === 0 || agg.headlineStatus === 'idle') {
+    return { visible: false, tone: 'muted', text: '', dotTone: 'muted' };
+  }
+
+  if (agg.remainingTaskCount === 0 && agg.unknownTaskCount === 0 && agg.completedTaskCount > 0) {
+    return { visible: true, tone: 'success', text: '✓', dotTone: 'success' };
+  }
+
+  const meta = getStatusMeta(agg.headlineStatus);
+  return {
+    visible: true,
+    tone: meta.tone,
+    text: `${agg.completedTaskCount}/${agg.totalVisibleTasks}`,
+    dotTone: meta.tone
+  };
+}
+
+export function formatCompactGitMeta(git) {
+  if (!git || typeof git !== 'object') {
+    return { visible: false, tone: 'muted', iconKind: 'muted', text: '' };
+  }
+  const state = git.state || '';
+  const tone = git.badgeTone || 'muted';
+  if (state === 'synced') {
+    return { visible: true, tone: 'success', iconKind: 'check', text: '' };
+  }
+  if (state === 'ahead') {
+    return { visible: true, tone: tone || 'primary', iconKind: 'branch', text: `↑${git.ahead || 0}` };
+  }
+  if (state === 'behind') {
+    return { visible: true, tone: tone || 'condition', iconKind: 'branch', text: `↓${git.behind || 0}` };
+  }
+  if (state === 'diverged') {
+    return { visible: true, tone: tone || 'condition', iconKind: 'branch', text: `↑${git.ahead || 0}↓${git.behind || 0}` };
+  }
+  if (state === 'dirty') {
+    const parts = [`✎${git.dirtyCount || 0}`];
+    if (git.ahead > 0) parts.push(`↑${git.ahead}`);
+    if (git.behind > 0) parts.push(`↓${git.behind}`);
+    return { visible: true, tone: tone || 'warning', iconKind: 'dirty', text: parts.join('') };
+  }
+  if (state === 'detached_head' || state === 'no_upstream' || state === 'non_github_upstream') {
+    return { visible: true, tone: tone || 'warning', iconKind: 'alert', text: '!' };
+  }
+  if (state === 'no_github_remote' || state === 'loading' || state === 'unavailable') {
+    return { visible: true, tone: 'muted', iconKind: 'muted', text: '' };
+  }
+  if (git.badgeText) {
+    return { visible: true, tone, iconKind: 'branch', text: String(git.badgeText).replace(/^GH\s*/, '') };
+  }
+  return { visible: false, tone: 'muted', iconKind: 'muted', text: '' };
+}
+
+export function formatCompactTaskStep(task) {
+  if (!task || typeof task !== 'object') {
+    return { visible: false, tone: 'muted', text: '' };
+  }
+  const status = task.effectiveStatus || 'idle';
+  if (status === 'idle' || status === 'completed' || !(task.totalSteps > 0)) {
+    return { visible: false, tone: 'muted', text: '' };
+  }
+  const meta = getStatusMeta(status);
+  return {
+    visible: true,
+    tone: meta.tone,
+    text: `${task.completedSteps || 0}/${task.totalSteps}`
+  };
+}
+
 export function defaultLoadingGitStatus() {
   return {
     state: 'loading',
@@ -180,11 +262,14 @@ export function buildSharedSnapshot({
     });
 
     const progressBadge = formatProjectBadge(agg);
+    const compactProgress = formatCompactProjectMeta(agg);
     const git = gitByWorkspaceKey.get(workspaceKey) || defaultLoadingGitStatus();
+    const compactGit = formatCompactGitMeta(git);
 
     const tasksWithBadges = agg.tasks.map((tv) => {
       const badge = formatTaskBadge(tv);
-      const entry = { ...tv, badge, workspaceKey, workspacePath, projectDisplayName: displayName };
+      const compactStep = formatCompactTaskStep(tv);
+      const entry = { ...tv, badge, compactStep, workspaceKey, workspacePath, projectDisplayName: displayName };
       if (tv.conversationId && !tv.archived && !ignored) {
         tasksByConversationId[tv.conversationId] = entry;
       }
@@ -205,7 +290,9 @@ export function buildSharedSnapshot({
       unknownTaskCount: agg.unknownTaskCount,
       headlineStatus: agg.headlineStatus,
       progressBadge,
+      compactProgress,
       git,
+      compactGit,
       tasks: tasksWithBadges,
       updatedAtMs: agg.updatedAtMs || reg?.addedAtMs || 0
     });

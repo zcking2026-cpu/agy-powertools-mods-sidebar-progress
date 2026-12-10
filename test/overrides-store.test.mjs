@@ -111,7 +111,17 @@ test('applyOverrideAction handles project/task overrides, one-click completion, 
     assert.equal(r4.state.archivedTasks['conv-old'], true);
     assert.equal(Boolean(r4.state.registeredWorkspaces[key]), true);
     assert.equal(r4.state.settings.showConversationBadges, false);
+    assert.equal(r4.state.settings.tintSidebarRows, true);
+    assert.equal(r4.state.settings.replaceNativeIcons, true);
     assert.equal(r4.state.settings.gitRefreshIntervalMs, DEFAULT_SETTINGS.gitRefreshIntervalMs);
+
+    const r5 = updateOverrides((st) => applyOverrideAction(st, {
+      type: 'update_settings',
+      settings: { tintSidebarRows: false, replaceNativeIcons: false }
+    }), { dataDir: dir, now: () => 3100 });
+    assert.equal(r5.result.ok, true);
+    assert.equal(r5.state.settings.tintSidebarRows, false);
+    assert.equal(r5.state.settings.replaceNativeIcons, false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(wsDir, { recursive: true, force: true });

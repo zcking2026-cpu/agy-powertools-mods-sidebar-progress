@@ -11,6 +11,9 @@ import {
 } from '../src/status-classifier.mjs';
 import {
   buildSharedSnapshot,
+  formatCompactGitMeta,
+  formatCompactProjectMeta,
+  formatCompactTaskStep,
   formatProjectBadge,
   formatTaskBadge
 } from '../src/view-model.mjs';
@@ -273,5 +276,25 @@ test('aggregateProject preserves completed+remaining+unknown===total and formats
   });
   assert.equal(snap.projects.length, 1);
   assert.equal(snap.projects[0].progressBadge.text, '✕ 完0 差1 · 3/7');
+  assert.equal(snap.projects[0].compactProgress.text, '0/1');
+  assert.equal(snap.projects[0].compactProgress.tone, 'error');
+  assert.equal(snap.tasksByConversationId['c1'].compactStep.text, '3/7');
   assert.ok(snap.noCdpNotice);
+
+  // Compact inline formatters (Approach A minimal sidebar meta)
+  assert.equal(formatCompactProjectMeta(agg1).text, '2/3');
+  assert.equal(formatCompactProjectMeta(agg1).tone, 'error');
+  assert.equal(formatCompactProjectMeta(agg3).text, '✓');
+  assert.equal(formatCompactProjectMeta(agg3).tone, 'success');
+  assert.equal(formatCompactProjectMeta(agg5).visible, false);
+
+  assert.equal(formatCompactGitMeta({ state: 'synced', badgeTone: 'success' }).text, '');
+  assert.equal(formatCompactGitMeta({ state: 'synced', badgeTone: 'success' }).iconKind, 'check');
+  assert.equal(formatCompactGitMeta({ state: 'ahead', ahead: 2, badgeTone: 'primary' }).text, '↑2');
+  assert.equal(formatCompactGitMeta({ state: 'diverged', ahead: 2, behind: 1, badgeTone: 'warning' }).text, '↑2↓1');
+  assert.equal(formatCompactGitMeta({ state: 'dirty', dirtyCount: 3, badgeTone: 'warning' }).text, '✎3');
+  assert.equal(formatCompactGitMeta({ state: 'no_github_remote', badgeTone: 'muted' }).iconKind, 'muted');
+
+  assert.equal(formatCompactTaskStep(tCrashed).text, '3/7');
+  assert.equal(formatCompactTaskStep(tDone1).visible, false);
 });

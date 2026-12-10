@@ -14,6 +14,8 @@ export const MAX_DIAGNOSTIC_LINES = 200;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   showConversationBadges: true,
+  tintSidebarRows: true,
+  replaceNativeIcons: true,
   gitRefreshIntervalMs: 60_000,
   diskScanIntervalMs: 15_000
 });
@@ -90,6 +92,7 @@ function hydrateOverrides(parsed, now = Date.now()) {
     throw Object.assign(new SyntaxError('Invalid overrides schema'), { code: 'INVALID_SCHEMA' });
   }
   const base = createEmptyOverrides(now);
+  const rawSettings = isPlainObject(parsed.settings) ? parsed.settings : {};
   return {
     schemaVersion: OVERRIDES_SCHEMA_VERSION,
     updatedAtMs: Number.isFinite(parsed.updatedAtMs) ? parsed.updatedAtMs : base.updatedAtMs,
@@ -100,7 +103,16 @@ function hydrateOverrides(parsed, now = Date.now()) {
     archivedTasks: isPlainObject(parsed.archivedTasks) ? parsed.archivedTasks : {},
     settings: {
       ...DEFAULT_SETTINGS,
-      ...(isPlainObject(parsed.settings) ? parsed.settings : {})
+      ...rawSettings,
+      showConversationBadges: typeof rawSettings.showConversationBadges === 'boolean'
+        ? rawSettings.showConversationBadges
+        : DEFAULT_SETTINGS.showConversationBadges,
+      tintSidebarRows: typeof rawSettings.tintSidebarRows === 'boolean'
+        ? rawSettings.tintSidebarRows
+        : DEFAULT_SETTINGS.tintSidebarRows,
+      replaceNativeIcons: typeof rawSettings.replaceNativeIcons === 'boolean'
+        ? rawSettings.replaceNativeIcons
+        : DEFAULT_SETTINGS.replaceNativeIcons
     }
   };
 }
@@ -490,8 +502,10 @@ export function applyOverrideAction(state, action) {
     if (!isPlainObject(action.settings)) {
       return { ok: false, code: 'INVALID_SETTINGS', message: 'settings object is required' };
     }
-    if (typeof action.settings.showConversationBadges === 'boolean') {
-      state.settings.showConversationBadges = action.settings.showConversationBadges;
+    for (const key of ['showConversationBadges', 'tintSidebarRows', 'replaceNativeIcons']) {
+      if (typeof action.settings[key] === 'boolean') {
+        state.settings[key] = action.settings[key];
+      }
     }
     for (const key of ['gitRefreshIntervalMs', 'diskScanIntervalMs']) {
       if (Number.isInteger(action.settings[key]) && action.settings[key] >= 5000 && action.settings[key] <= 600_000) {
