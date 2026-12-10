@@ -8,6 +8,7 @@ import {
   normalizeWorkspaceKey
 } from './paths.mjs';
 import {
+  DEFAULT_SETTINGS,
   appendDiagnostic,
   applyOverrideAction,
   readOverrides,
@@ -38,6 +39,7 @@ function buildLiveStepInfo(liveUpdateSteps, updatedAtMs) {
 export async function startSidecar(opts = {}) {
   const dataDir = opts.dataDir || getPluginDataDir();
   const appDataDir = opts.appDataDir || getAntigravityDataDir();
+  const readOverridesOpts = opts.readOverridesOpts || {};
   const gitInspector = createGitInspector();
   const stepReader = createStepReader({ appDataDir });
   const hostScanner = createHostWorkspaceScanner(appDataDir);
@@ -49,6 +51,19 @@ export async function startSidecar(opts = {}) {
   let diskScanTimer = null;
   let gitTimer = null;
   let stopped = false;
+
+  function safePushNow(source) {
+    if (stopped) return Promise.resolve();
+    return Promise.resolve()
+      .then(() => cdp.pushNow(currentSnapshot))
+      .catch((err) => {
+        appendDiagnostic({
+          code: `${source}_push_error`,
+          errorCode: String(err?.code || ''),
+          detail: err?.message || String(err)
+        }, dataDir);
+      });
+  }
 
   function buildAggregatedState(overrides) {
     const cdpDiscovered = [];
@@ -149,7 +164,7 @@ export async function startSidecar(opts = {}) {
         stepInfoByConversationId.set(conv.id, res);
         if (res.scanStatus === 'budget_exhausted' && !res.deepAttempted && !stopped) {
           stepReader.scheduleDeepScan(conv.id, () => {
-            if (!stopped) void cdp.pushNow(currentSnapshot);
+            void safePushNow('deep_scan');
           });
         }
       }
@@ -164,7 +179,7 @@ export async function startSidecar(opts = {}) {
   }
 
   function currentSnapshot() {
-    const overrides = readOverrides(dataDir);
+    const overrides = readOverrides(dataDir, readOverridesOpts);
     const {
       discoveredWorkspaces,
       nativeConversationsByWorkspace,
@@ -183,18 +198,27 @@ export async function startSidecar(opts = {}) {
   }
 
   async function refreshGit(targetWorkspacePath = '', force = false) {
-    if (targetWorkspacePath) {
-      await gitInspector.inspect(targetWorkspacePath, { force: true });
-      await cdp.pushNow(currentSnapshot);
-      return { ok: true };
+    try {
+      if (targetWorkspacePath) {
+        await gitInspector.inspect(targetWorkspacePath, { force: true });
+        await safePushNow('git_single');
+        return { ok: true };
+      }
+      const overrides = readOverrides(dataDir, readOverridesOpts);
+      const { discoveredWorkspaces } = buildAggregatedState(overrides);
+      const paths = [...discoveredWorkspaces.values()].map((w) => w.workspacePath);
+      for (const key of discoveredWorkspaces.keys()) knownWorkspaceKeys.add(key);
+      await gitInspector.inspectMany(paths, { force });
+      await safePushNow('git_batch');
+      return { ok: true, count: paths.length };
+    } catch (err) {
+      appendDiagnostic({
+        code: 'background_git_refresh_error',
+        errorCode: String(err?.code || ''),
+        detail: err?.message || String(err)
+      }, dataDir);
+      return { ok: false, code: err?.code || 'GIT_REFRESH_ERROR', message: err?.message || 'Git refresh failed' };
     }
-    const overrides = readOverrides(dataDir);
-    const { discoveredWorkspaces } = buildAggregatedState(overrides);
-    const paths = [...discoveredWorkspaces.values()].map((w) => w.workspacePath);
-    for (const key of discoveredWorkspaces.keys()) knownWorkspaceKeys.add(key);
-    await gitInspector.inspectMany(paths, { force });
-    await cdp.pushNow(currentSnapshot);
-    return { ok: true, count: paths.length };
   }
 
   async function handleAction(action) {
@@ -222,31 +246,37 @@ export async function startSidecar(opts = {}) {
       return { ok: false, code: err?.code || 'STORE_ERROR', message: err?.message || 'Failed to update overrides' };
     }
     if (action?.type === 'register_workspace' && result?.ok) {
-      void refreshGit(action.workspacePath, true).catch((err) => {
-        appendDiagnostic({ code: 'register_git_refresh_error', detail: err?.message || String(err) }, dataDir);
-      });
+      void refreshGit(action.workspacePath, true);
     } else {
-      void cdp.pushNow(currentSnapshot).catch((err) => {
-        appendDiagnostic({ code: 'cdp_push_error', detail: err?.message || String(err) }, dataDir);
-      });
+      void safePushNow('override_action');
     }
     return result;
   }
 
   const cdp = createCdpController({
     getConversationMap: () => {
-      const overrides = readOverrides(dataDir);
-      return buildAggregatedState(overrides).convToWorkspace;
+      try {
+        const overrides = readOverrides(dataDir, readOverridesOpts);
+        return buildAggregatedState(overrides).convToWorkspace;
+      } catch (err) {
+        appendDiagnostic({ code: 'cdp_conv_map_error', detail: err?.message || String(err) }, dataDir);
+        return { ...(hostScanned.conversationToWorkspace || {}) };
+      }
     },
     resolveWorkspaceForConversation: (cid) => {
-      const overrides = readOverrides(dataDir);
-      const { convToWorkspace, discoveredWorkspaces } = buildAggregatedState(overrides);
-      const key = convToWorkspace[cid];
-      if (!key) return null;
-      const wsPath = discoveredWorkspaces.get(key)?.workspacePath
-        || overrides.registeredWorkspaces?.[key]?.workspacePath
-        || key;
-      return { workspaceKey: key, workspacePath: wsPath };
+      try {
+        const overrides = readOverrides(dataDir, readOverridesOpts);
+        const { convToWorkspace, discoveredWorkspaces } = buildAggregatedState(overrides);
+        const key = convToWorkspace[cid];
+        if (!key) return null;
+        const wsPath = discoveredWorkspaces.get(key)?.workspacePath
+          || overrides.registeredWorkspaces?.[key]?.workspacePath
+          || key;
+        return { workspaceKey: key, workspacePath: wsPath };
+      } catch (err) {
+        appendDiagnostic({ code: 'cdp_resolve_conv_error', detail: err?.message || String(err) }, dataDir);
+        return null;
+      }
     },
     onTelemetry: (targetId, snap) => {
       telemetryByTarget.set(targetId, snap);
@@ -265,18 +295,12 @@ export async function startSidecar(opts = {}) {
         }
       }
       if (hasNewWorkspace) {
-        void refreshGit('', false).catch((err) => {
-          appendDiagnostic({ code: 'telemetry_git_refresh_error', detail: err?.message || String(err) }, dataDir);
-        });
+        void refreshGit('', false);
       }
     },
     onTargetDisconnected: (targetId) => {
       telemetryByTarget.delete(targetId);
-      if (!stopped) {
-        void cdp.pushNow(currentSnapshot).catch((err) => {
-          appendDiagnostic({ code: 'cdp_disconnect_push_error', detail: err?.message || String(err) }, dataDir);
-        });
-      }
+      void safePushNow('cdp_disconnect');
     },
     onAction: (action) => {
       void handleAction(action).catch((err) => {
@@ -319,30 +343,39 @@ export async function startSidecar(opts = {}) {
       if (watchDebounce) clearTimeout(watchDebounce);
       watchDebounce = setTimeout(() => {
         watchDebounce = null;
-        if (!stopped) void cdp.pushNow(currentSnapshot);
+        void safePushNow('overrides_watch');
       }, 120);
     });
   } catch (err) {
     appendDiagnostic({ code: 'overrides_watch_error', detail: err?.message || String(err) }, dataDir);
   }
 
-  const initialSettings = readOverrides(dataDir).settings;
+  let initialSettings = DEFAULT_SETTINGS;
+  try {
+    initialSettings = readOverrides(dataDir, readOverridesOpts).settings || DEFAULT_SETTINGS;
+  } catch (err) {
+    appendDiagnostic({ code: 'initial_settings_read_error', detail: err?.message || String(err) }, dataDir);
+  }
   const diskScanMs = opts.diskScanIntervalMs || initialSettings.diskScanIntervalMs || 15_000;
   const gitRefreshMs = opts.gitRefreshIntervalMs || initialSettings.gitRefreshIntervalMs || 60_000;
 
-  diskScanTimer = setInterval(() => {
+  function runDiskScanTick() {
     try {
       hostScanned = hostScanner.scanPass();
-      void cdp.pushNow(currentSnapshot);
     } catch (err) {
       appendDiagnostic({ code: 'disk_scan_error', detail: err?.message || String(err) }, dataDir);
     }
-  }, diskScanMs);
+    return safePushNow('disk_scan');
+  }
+
+  function runGitRefreshTick() {
+    return refreshGit('', false);
+  }
+
+  diskScanTimer = setInterval(() => { void runDiskScanTick(); }, diskScanMs);
   diskScanTimer.unref?.();
 
-  gitTimer = setInterval(() => {
-    void refreshGit('', false);
-  }, gitRefreshMs);
+  gitTimer = setInterval(() => { void runGitRefreshTick(); }, gitRefreshMs);
   gitTimer.unref?.();
 
   return {
@@ -350,6 +383,8 @@ export async function startSidecar(opts = {}) {
     cdp,
     getSnapshot: currentSnapshot,
     handleAction,
+    runDiskScanTick,
+    runGitRefreshTick,
     async stop() {
       stopped = true;
       if (watcher) {

@@ -21,7 +21,9 @@ import {
   scanLocalHostWorkspaces,
   collectAllWorkspaces
 } from '../src/workspace-inventory.mjs';
-import { createEmptyOverrides } from '../src/overrides-store.mjs';
+import { createEmptyOverrides, applyOverrideAction } from '../src/overrides-store.mjs';
+import { decodeFileUri, isSafeLocalWorkspacePath, normalizeWorkspaceKey } from '../src/paths.mjs';
+import { resolveHeaderIdentities } from '../src/cdp-client.mjs';
 
 function makeTempDir(prefix = 'sp-git-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -445,4 +447,43 @@ test('scanLocalHostWorkspaces discovers projects from WAL conversations/*.db wit
     try { writerDb?.close(); } catch {}
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('Windows network-share / UNC paths are rejected across CDP, inventory, Aux, and Git before any filesystem or Git call (F-017)', async () => {
+  const networkInputs = [
+    '\\\\evil-share.local\\team\\repo',
+    '//evil-share.local/team/repo',
+    '\\\\?\\UNC\\evil-share.local\\team\\repo',
+    'file://evil-share.local/team/repo'
+  ];
+
+  let gitInvoked = false;
+  const inspector = createGitInspector({
+    execGit: async () => {
+      gitInvoked = true;
+      throw new Error('git must NEVER be invoked for network-share paths');
+    }
+  });
+
+  const overrides = createEmptyOverrides(1000);
+  for (const badPath of networkInputs) {
+    assert.equal(isSafeLocalWorkspacePath(badPath, 'win32'), false, `should reject ${badPath}`);
+    assert.equal(decodeFileUri(badPath, 'win32'), '', `decodeFileUri should reject ${badPath}`);
+    assert.equal(normalizeWorkspaceKey(badPath, 'win32'), '', `normalizeWorkspaceKey should reject ${badPath}`);
+
+    // Aux Pane register_workspace rejects before fs.statSync
+    const regRes = applyOverrideAction(overrides, { type: 'register_workspace', workspacePath: badPath });
+    assert.equal(regRes.ok, false);
+    assert.equal(regRes.code, 'INVALID_WORKSPACE');
+
+    // CDP header resolution rejects remote file:// share URIs
+    const resolved = resolveHeaderIdentities([{ hid: 'h-unc', folderUri: badPath, childConversationIds: [] }], {}, 'win32');
+    assert.equal(resolved.size, 0);
+
+    // Git inspector rejects before version check, fs.statSync, or git execution
+    const gitRes = await inspector.inspect(badPath, { force: true });
+    assert.equal(gitRes.state, 'unavailable');
+    assert.equal(gitRes.probeError, 'unsupported_network_workspace');
+  }
+  assert.equal(gitInvoked, false);
 });

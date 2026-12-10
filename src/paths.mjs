@@ -9,23 +9,55 @@ export function isValidConversationId(id) {
   return typeof id === 'string' && SAFE_ID_RE.test(id);
 }
 
+export function isSafeLocalWorkspacePath(inputPath, platform = process.platform) {
+  if (typeof inputPath !== 'string') return false;
+  const trimmed = inputPath.trim();
+  if (!trimmed || trimmed.includes('\0')) return false;
+
+  let candidate = trimmed;
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') {
+        return false;
+      }
+      candidate = decodeURIComponent(parsed.pathname || '');
+      if (platform === 'win32' && /^\/[a-zA-Z]:/.test(candidate)) {
+        candidate = candidate.slice(1);
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  if (!candidate || candidate.includes('\0')) return false;
+  // Reject UNC / network-share / Windows device prefixes (\\server\share, //server/share, \\?\UNC\..., \\.\...)
+  if (/^[/\\]{2}/.test(candidate)) return false;
+
+  if (platform === 'win32') {
+    const resolved = path.win32.resolve(candidate);
+    if (!/^[a-zA-Z]:\\/.test(resolved)) return false;
+  }
+  return true;
+}
+
 export function decodeFileUri(uri, platform = process.platform) {
   if (typeof uri !== 'string') return '';
   const trimmed = uri.trim();
   if (!trimmed) return '';
-  if (!/^file:\/\//i.test(trimmed)) return trimmed;
+  if (!/^file:\/\//i.test(trimmed)) {
+    return isSafeLocalWorkspacePath(trimmed, platform) ? trimmed : '';
+  }
   try {
     const parsed = new URL(trimmed);
-    let pathname = decodeURIComponent(parsed.pathname || '');
-    if (platform === 'win32') {
-      if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') {
-        return `//${parsed.hostname}${pathname}`;
-      }
-      if (/^\/[a-zA-Z]:/.test(pathname)) {
-        pathname = pathname.slice(1);
-      }
+    if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') {
+      return '';
     }
-    return pathname;
+    let pathname = decodeURIComponent(parsed.pathname || '');
+    if (platform === 'win32' && /^\/[a-zA-Z]:/.test(pathname)) {
+      pathname = pathname.slice(1);
+    }
+    return isSafeLocalWorkspacePath(pathname, platform) ? pathname : '';
   } catch {
     return '';
   }
@@ -35,12 +67,14 @@ export function normalizeWorkspaceKey(inputPath, platform = process.platform) {
   if (typeof inputPath !== 'string') return '';
   let raw = inputPath.trim();
   if (!raw) return '';
+  if (!isSafeLocalWorkspacePath(raw, platform)) return '';
   if (/^file:\/\//i.test(raw)) {
     raw = decodeFileUri(raw, platform);
     if (!raw) return '';
   }
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const resolved = pathApi.resolve(raw);
+  if (platform === 'win32' && !/^[a-zA-Z]:\\/.test(resolved)) return '';
   let normalized = resolved.replace(/\\/g, '/');
   if (platform === 'win32') {
     if (/^[a-zA-Z]:\/+$/.test(normalized)) {

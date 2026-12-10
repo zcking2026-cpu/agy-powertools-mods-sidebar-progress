@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
-import { normalizeWorkspaceKey } from './paths.mjs';
+import { isSafeLocalWorkspacePath, normalizeWorkspaceKey } from './paths.mjs';
 
 export const MIN_GIT_VERSION = Object.freeze([2, 38, 0]);
 const DEFAULT_TTL_MS = 15_000;
@@ -213,6 +213,9 @@ export function createGitInspector({
   }
 
   async function inspect(workspacePath, { force = false } = {}) {
+    if (!isSafeLocalWorkspacePath(workspacePath)) {
+      return buildResult({ probeError: 'unsupported_network_workspace' });
+    }
     const key = normalizeWorkspaceKey(workspacePath);
     if (!key) return buildResult({ probeError: 'invalid_workspace' });
 

@@ -1073,7 +1073,9 @@ export function createCdpController({
       reason: attached.size > 0 ? 'connected' : 'no_hub_targets',
       capabilities: firstCaps
     });
-    await pushNow(snapshotProvider);
+    try {
+      await pushNow(snapshotProvider);
+    } catch { /* transient snapshot errors retry on next poll */ }
   }
 
   return {
@@ -1086,10 +1088,10 @@ export function createCdpController({
     },
     start(snapshotProvider) {
       stopped = false;
-      void pollOnce(snapshotProvider);
-      pollTimer = setInterval(() => { void pollOnce(snapshotProvider); }, pollIntervalMs);
+      void pollOnce(snapshotProvider).catch(() => {});
+      pollTimer = setInterval(() => { void pollOnce(snapshotProvider).catch(() => {}); }, pollIntervalMs);
       pollTimer.unref?.();
-      heartbeatTimer = setInterval(() => { void sendHeartbeats(); }, heartbeatIntervalMs);
+      heartbeatTimer = setInterval(() => { void sendHeartbeats().catch(() => {}); }, heartbeatIntervalMs);
       heartbeatTimer.unref?.();
     },
     pushNow,

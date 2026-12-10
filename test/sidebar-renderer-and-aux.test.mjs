@@ -756,3 +756,67 @@ test('startSidecar V2 integrates host inventory, update_steps reader, overrides,
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Sidecar background refresh survives exhausted transient override read error and succeeds on retry (F-018)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ptmod-sidecar-bg-'));
+  const appDataDir = path.join(root, 'antigravity');
+  const dataDir = path.join(root, 'plugin-data');
+  const wsDir = path.join(root, 'retry-proj');
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.mkdirSync(path.join(appDataDir, 'annotations'), { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  // Seed overrides.json so readFileSyncImpl hits it
+  updateOverrides((st) => applyOverrideAction(st, { type: 'register_workspace', workspacePath: wsDir }), { dataDir });
+
+  let failOverridesRead = true;
+  const readOverridesOpts = {
+    retryDelaysMs: [1, 1],
+    readFileSyncImpl: (filePath, enc) => {
+      if (failOverridesRead && String(filePath).endsWith('overrides.json')) {
+        const err = new Error('transient lock');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return fs.readFileSync(filePath, enc);
+    }
+  };
+
+  let unhandled = null;
+  const onUnhandled = (reason) => { unhandled = reason; };
+  process.on('unhandledRejection', onUnhandled);
+
+  const runtime = await startSidecar({
+    dataDir,
+    appDataDir,
+    auxPort: 0,
+    auxToken: 'bg-test-token',
+    enableCdp: false,
+    diskScanIntervalMs: 60_000,
+    gitRefreshIntervalMs: 60_000,
+    readOverridesOpts
+  });
+
+  try {
+    // 1. Background git refresh and disk scan while overrides.json read exhausts EBUSY retries -> MUST NOT reject or crash
+    const failTick = await runtime.runGitRefreshTick();
+    assert.equal(failTick.ok, false);
+    assert.equal(failTick.code, 'TRANSIENT_IO_ERROR');
+    await runtime.runDiskScanTick();
+
+    const diag = fs.readFileSync(path.join(dataDir, 'diagnostics.jsonl'), 'utf8');
+    assert.match(diag, /background_git_refresh_error/);
+    assert.equal(unhandled, null);
+
+    // 2. Transient condition clears -> next scheduled background refresh succeeds cleanly
+    failOverridesRead = false;
+    const okTick = await runtime.runGitRefreshTick();
+    assert.equal(okTick.ok, true);
+    assert.equal(okTick.count, 1);
+    assert.equal(unhandled, null);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    await runtime.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

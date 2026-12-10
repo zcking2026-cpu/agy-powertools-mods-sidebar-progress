@@ -111,7 +111,7 @@ function migrateLegacyV1State(rawV1, now = Date.now()) {
   if (isPlainObject(rawV1.registeredWorkspaces)) {
     for (const [k, reg] of Object.entries(rawV1.registeredWorkspaces)) {
       if (!isPlainObject(reg) || typeof reg.workspacePath !== 'string' || !reg.workspacePath.trim()) continue;
-      const key = normalizeWorkspaceKey(reg.workspacePath) || k;
+      const key = normalizeWorkspaceKey(reg.workspacePath);
       if (!key) continue;
       migrated.registeredWorkspaces[key] = {
         workspaceKey: key,
@@ -126,7 +126,9 @@ function migrateLegacyV1State(rawV1, now = Date.now()) {
   if (isPlainObject(rawV1.projects)) {
     for (const [k, proj] of Object.entries(rawV1.projects)) {
       if (!isPlainObject(proj)) continue;
-      const key = (typeof proj.workspacePath === 'string' && normalizeWorkspaceKey(proj.workspacePath)) || k;
+      const key = typeof proj.workspacePath === 'string'
+        ? normalizeWorkspaceKey(proj.workspacePath)
+        : normalizeWorkspaceKey(k);
       if (!key) continue;
       if (proj.ignored === true) {
         migrated.ignoredWorkspaces[key] = true;
