@@ -111,3 +111,35 @@ test('installPlugin upgrades V1 -> V2 cleanly, removes legacy hooks/mcp/rules, p
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('installPlugin upgrades cleanly in place when target root directory is locked with EPERM on Windows', () => {
+  const tmp = makeTempDir('sp-inst-lock-');
+  const fakeHome = path.join(tmp, 'home');
+  const installDir = path.join(fakeHome, '.gemini', 'config', 'plugins', PLUGIN_ID);
+  fs.mkdirSync(path.join(installDir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(installDir, 'hooks.json'), '{"legacy":true}\n', 'utf8');
+  fs.writeFileSync(path.join(installDir, 'src', 'obsolete.mjs'), '// stale\n', 'utf8');
+
+  try {
+    const res = installPlugin({
+      sourceDir: path.resolve('.'),
+      targetHome: fakeHome,
+      nodeExec: process.execPath,
+      rmSyncImpl: (target, opts) => {
+        if (path.resolve(target) === path.resolve(installDir)) {
+          const err = new Error('directory locked by running sidecar');
+          err.code = 'EPERM';
+          throw err;
+        }
+        return fs.rmSync(target, opts);
+      }
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.removedLegacyManifests, true);
+    assert.equal(fs.existsSync(path.join(installDir, 'hooks.json')), false);
+    assert.equal(fs.existsSync(path.join(installDir, 'src', 'obsolete.mjs')), false);
+    assert.equal(fs.existsSync(path.join(installDir, 'src', 'sidebar-renderer.js')), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

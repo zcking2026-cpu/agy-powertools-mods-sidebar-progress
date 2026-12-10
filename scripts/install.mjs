@@ -41,10 +41,33 @@ function writeInstalledManifests(installDir, nodeExec) {
   fs.writeFileSync(sidecarPath, JSON.stringify(sidecarJson, null, 2) + '\n', 'utf8');
 }
 
+function cleanDirectoryInPlace(dirPath, rmSyncImpl = fs.rmSync) {
+  if (!fs.existsSync(dirPath)) return;
+  try {
+    rmSyncImpl(dirPath, { recursive: true, force: true });
+    return;
+  } catch (err) {
+    if (err?.code !== 'EPERM' && err?.code !== 'EBUSY') throw err;
+  }
+  for (const entry of fs.readdirSync(dirPath)) {
+    const child = path.join(dirPath, entry);
+    try {
+      rmSyncImpl(child, { recursive: true, force: true });
+    } catch (err) {
+      if ((err?.code === 'EPERM' || err?.code === 'EBUSY') && fs.lstatSync(child).isDirectory()) {
+        cleanDirectoryInPlace(child, rmSyncImpl);
+      } else {
+        throw err;
+      }
+    }
+  }
+}
+
 export function installPlugin({
   sourceDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
   targetHome = os.homedir(),
-  nodeExec = process.execPath
+  nodeExec = process.execPath,
+  rmSyncImpl = fs.rmSync
 } = {}) {
   const installDir = getPluginInstallDir(targetHome);
   fs.mkdirSync(path.dirname(installDir), { recursive: true });
@@ -53,10 +76,8 @@ export function installPlugin({
     fs.existsSync(path.join(installDir, entry))
   );
 
-  // Clean previous installed code directory (never touches plugin_data or sibling agy-powertools)
-  if (fs.existsSync(installDir)) {
-    fs.rmSync(installDir, { recursive: true, force: true });
-  }
+  // Clean previous installed code directory (falls back to in-place cleanup if locked as a running Sidecar cwd on Windows)
+  cleanDirectoryInPlace(installDir, rmSyncImpl);
   fs.mkdirSync(installDir, { recursive: true });
 
   for (const item of COPY_ITEMS) {
