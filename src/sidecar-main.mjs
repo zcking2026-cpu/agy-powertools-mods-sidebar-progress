@@ -1,33 +1,180 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { getAntigravityDataDir, getPluginDataDir } from './paths.mjs';
-import { appendDiagnostic, readState, updateState } from './store.mjs';
-import { applyManualAction } from './domain-actions.mjs';
-import { reconcileActiveTurns } from './reconciler.mjs';
+import {
+  decodeFileUri,
+  displayNameFromWorkspacePath,
+  getAntigravityDataDir,
+  getPluginDataDir,
+  normalizeWorkspaceKey
+} from './paths.mjs';
+import {
+  appendDiagnostic,
+  applyOverrideAction,
+  readOverrides,
+  updateOverrides
+} from './overrides-store.mjs';
+import { createStepReader, normalizeNativeSteps } from './step-reader.mjs';
 import { createGitInspector } from './git-inspector.mjs';
 import { collectAllWorkspaces, scanLocalHostWorkspaces } from './workspace-inventory.mjs';
 import { buildSharedSnapshot } from './view-model.mjs';
 import { startAuxPaneServer } from './aux-pane-server.mjs';
 import { createCdpController } from './cdp-client.mjs';
 
+function buildLiveStepInfo(liveUpdateSteps, updatedAtMs) {
+  if (!Array.isArray(liveUpdateSteps) || liveUpdateSteps.length === 0) return null;
+  const normalized = normalizeNativeSteps(liveUpdateSteps);
+  if (normalized.totalSteps === 0) return null;
+  return {
+    scanStatus: 'found',
+    source: 'update_steps',
+    ...normalized,
+    trailingError: { hasError: false, message: '' },
+    staleSteps: false,
+    updatedAtMs: updatedAtMs || Date.now(),
+    lastTranscriptMs: updatedAtMs || Date.now()
+  };
+}
+
 export async function startSidecar(opts = {}) {
   const dataDir = opts.dataDir || getPluginDataDir();
   const appDataDir = opts.appDataDir || getAntigravityDataDir();
   const gitInspector = createGitInspector();
+  const stepReader = createStepReader({ appDataDir });
 
   let hostScanned = scanLocalHostWorkspaces(appDataDir);
-  let cdpDiscovered = [];
-  let cdpLiveConversationIds = null;
+  const telemetryByTarget = new Map();
+  const knownWorkspaceKeys = new Set();
   let watcher = null;
-  let reconcileTimer = null;
+  let diskScanTimer = null;
   let gitTimer = null;
+  let stopped = false;
+
+  function buildAggregatedState(overrides) {
+    const cdpDiscovered = [];
+    const convToWorkspace = { ...(hostScanned.conversationToWorkspace || {}) };
+    const mergedConvsById = new Map();
+
+    // 1. Collect authoritative live CDP telemetry from all attached Hub targets
+    for (const tele of telemetryByTarget.values()) {
+      for (const proj of tele.projects || []) {
+        if (!proj?.folderUri) continue;
+        const decoded = decodeFileUri(proj.folderUri);
+        const key = normalizeWorkspaceKey(decoded);
+        if (key) {
+          cdpDiscovered.push({
+            workspaceKey: key,
+            workspacePath: decoded,
+            displayName: proj.name || displayNameFromWorkspacePath(decoded) || key
+          });
+        }
+      }
+      for (const hdr of tele.resolvedHeaders || []) {
+        if (hdr?.workspaceKey && hdr?.workspacePath) {
+          cdpDiscovered.push({
+            workspaceKey: hdr.workspaceKey,
+            workspacePath: hdr.workspacePath,
+            displayName: hdr.displayName || displayNameFromWorkspacePath(hdr.workspacePath) || hdr.workspaceKey
+          });
+        }
+      }
+      for (const conv of tele.conversations || []) {
+        const cid = String(conv?.id || '').trim();
+        if (!cid) continue;
+        let wsKey = '';
+        if (conv.workspaceUri) {
+          const decoded = decodeFileUri(conv.workspaceUri);
+          wsKey = normalizeWorkspaceKey(decoded);
+          if (wsKey) {
+            cdpDiscovered.push({
+              workspaceKey: wsKey,
+              workspacePath: decoded,
+              displayName: displayNameFromWorkspacePath(decoded) || wsKey
+            });
+          }
+        }
+        if (!wsKey) wsKey = convToWorkspace[cid] || '';
+        if (!wsKey) continue;
+        convToWorkspace[cid] = wsKey;
+
+        const existing = mergedConvsById.get(cid);
+        const liveStepInfo = buildLiveStepInfo(conv.liveUpdateSteps, conv.lastModifiedMs || tele.capturedAtMs);
+        const candidate = {
+          ...conv,
+          workspaceKey: wsKey,
+          ...(liveStepInfo ? { liveStepInfo } : {})
+        };
+        if (!existing || (candidate.lastModifiedMs || 0) >= (existing.lastModifiedMs || 0) || (liveStepInfo && !existing.liveStepInfo)) {
+          mergedConvsById.set(cid, candidate);
+        }
+      }
+    }
+
+    // 2. Supplement with zero-write local host DB conversations when absent from live CDP telemetry
+    for (const conv of hostScanned.scannedConversations || []) {
+      const cid = String(conv?.id || '').trim();
+      if (!cid || mergedConvsById.has(cid)) continue;
+      const wsKey = conv.workspaceKey || convToWorkspace[cid] || '';
+      if (!wsKey) continue;
+      mergedConvsById.set(cid, { ...conv, workspaceKey: wsKey });
+    }
+
+    // 3. Supplement annotation-only conversations that actually have brain/<cid> transcript/task.md
+    for (const [cid, wsKey] of Object.entries(hostScanned.conversationToWorkspace || {})) {
+      if (!cid || !wsKey || mergedConvsById.has(cid)) continue;
+      const probe = stepReader.readConversationSteps(cid);
+      if (probe.scanStatus !== 'missing') {
+        mergedConvsById.set(cid, {
+          id: cid,
+          title: cid,
+          workspaceKey: wsKey,
+          status: 1,
+          hasHistory: true,
+          lastModifiedMs: probe.lastTranscriptMs || probe.updatedAtMs || 0
+        });
+      }
+    }
+
+    const discoveredWorkspaces = collectAllWorkspaces({ overrides, cdpDiscovered, hostScanned });
+    const nativeConversationsByWorkspace = new Map();
+    const stepInfoByConversationId = new Map();
+
+    for (const conv of mergedConvsById.values()) {
+      const list = nativeConversationsByWorkspace.get(conv.workspaceKey) || [];
+      list.push(conv);
+      nativeConversationsByWorkspace.set(conv.workspaceKey, list);
+
+      if (!conv.liveStepInfo) {
+        const res = stepReader.readConversationSteps(conv.id);
+        stepInfoByConversationId.set(conv.id, res);
+        if (res.scanStatus === 'budget_exhausted' && !stopped) {
+          stepReader.scheduleDeepScan(conv.id, () => {
+            if (!stopped) void cdp.pushNow(currentSnapshot);
+          });
+        }
+      }
+    }
+
+    return {
+      discoveredWorkspaces,
+      nativeConversationsByWorkspace,
+      stepInfoByConversationId,
+      convToWorkspace
+    };
+  }
 
   function currentSnapshot() {
-    const state = readState(dataDir);
-    const discovered = collectAllWorkspaces({ state, cdpDiscovered, hostScanned });
+    const overrides = readOverrides(dataDir);
+    const {
+      discoveredWorkspaces,
+      nativeConversationsByWorkspace,
+      stepInfoByConversationId
+    } = buildAggregatedState(overrides);
+
     return buildSharedSnapshot({
-      state,
-      discoveredWorkspaces: discovered,
+      overrides,
+      discoveredWorkspaces,
+      nativeConversationsByWorkspace,
+      stepInfoByConversationId,
       gitByWorkspaceKey: gitInspector.getAllCached(),
       cdpStatus: cdp.getStatus()
     });
@@ -39,9 +186,10 @@ export async function startSidecar(opts = {}) {
       await cdp.pushNow(currentSnapshot);
       return { ok: true };
     }
-    const state = readState(dataDir);
-    const all = collectAllWorkspaces({ state, cdpDiscovered, hostScanned });
-    const paths = [...all.values()].map((w) => w.workspacePath);
+    const overrides = readOverrides(dataDir);
+    const { discoveredWorkspaces } = buildAggregatedState(overrides);
+    const paths = [...discoveredWorkspaces.values()].map((w) => w.workspacePath);
+    for (const key of discoveredWorkspaces.keys()) knownWorkspaceKeys.add(key);
     await gitInspector.inspectMany(paths, { force });
     await cdp.pushNow(currentSnapshot);
     return { ok: true, count: paths.length };
@@ -51,7 +199,7 @@ export async function startSidecar(opts = {}) {
     if (action?.type === 'refresh_git') {
       return refreshGit(action.workspacePath || '', true);
     }
-    const { result } = updateState((state) => applyManualAction(state, action), { dataDir });
+    const { result } = updateOverrides((st) => applyOverrideAction(st, action), { dataDir });
     if (action?.type === 'register_workspace' && result?.ok) {
       void refreshGit(action.workspacePath, true);
     } else {
@@ -60,35 +208,44 @@ export async function startSidecar(opts = {}) {
     return result;
   }
 
-  function runReconcile() {
-    try {
-      const { result } = updateState((state) => reconcileActiveTurns(state, {
-        appDataDir,
-        cdpLiveConversationIds
-      }), { dataDir });
-      if (result?.changed) {
-        void cdp.pushNow(currentSnapshot);
-      }
-    } catch (err) {
-      appendDiagnostic({ code: 'reconciler_tick_error', detail: err?.message || String(err) }, dataDir);
-    }
-  }
-
   const cdp = createCdpController({
-    getConversationMap: () => readState(dataDir).conversationToWorkspace || {},
+    getConversationMap: () => {
+      const overrides = readOverrides(dataDir);
+      return buildAggregatedState(overrides).convToWorkspace;
+    },
     resolveWorkspaceForConversation: (cid) => {
-      const st = readState(dataDir);
-      const key = st.conversationToWorkspace?.[cid];
+      const overrides = readOverrides(dataDir);
+      const { convToWorkspace, discoveredWorkspaces } = buildAggregatedState(overrides);
+      const key = convToWorkspace[cid];
       if (!key) return null;
-      const wsPath = st.projects?.[key]?.workspacePath || st.registeredWorkspaces?.[key]?.workspacePath || key;
+      const wsPath = discoveredWorkspaces.get(key)?.workspacePath
+        || overrides.registeredWorkspaces?.[key]?.workspacePath
+        || key;
       return { workspaceKey: key, workspacePath: wsPath };
     },
-    onDiscoveredWorkspaces: (items) => {
-      cdpDiscovered = items;
-      void refreshGit('', false);
+    onTelemetry: (targetId, snap) => {
+      telemetryByTarget.set(targetId, snap);
+      let hasNewWorkspace = false;
+      for (const proj of snap.projects || []) {
+        const key = proj?.folderUri ? normalizeWorkspaceKey(decodeFileUri(proj.folderUri)) : '';
+        if (key && !knownWorkspaceKeys.has(key)) {
+          knownWorkspaceKeys.add(key);
+          hasNewWorkspace = true;
+        }
+      }
+      for (const hdr of snap.resolvedHeaders || []) {
+        if (hdr?.workspaceKey && !knownWorkspaceKeys.has(hdr.workspaceKey)) {
+          knownWorkspaceKeys.add(hdr.workspaceKey);
+          hasNewWorkspace = true;
+        }
+      }
+      if (hasNewWorkspace) {
+        void refreshGit('', false);
+      }
     },
-    onLiveConversations: (liveSet) => {
-      cdpLiveConversationIds = liveSet;
+    onTargetDisconnected: (targetId) => {
+      telemetryByTarget.delete(targetId);
+      if (!stopped) void cdp.pushNow(currentSnapshot);
     },
     onAction: (action) => {
       void handleAction(action);
@@ -109,46 +266,64 @@ export async function startSidecar(opts = {}) {
       onRescanInventory: async () => {
         hostScanned = scanLocalHostWorkspaces(appDataDir);
         await refreshGit('', true);
-        return { ok: true, discovered: hostScanned.length };
+        return { ok: true, discovered: hostScanned.workspaces.length };
       }
     });
   }
 
-  // Initial reconcile & git probe
-  runReconcile();
+  // Initial local Git probe & optional CDP observer start
   void refreshGit('', false);
-  cdp.start(currentSnapshot);
+  if (opts.enableCdp !== false) {
+    cdp.start(currentSnapshot);
+  }
 
-  // Watch state.json changes from hooks/MCP
+  // Watch overrides.json changes
   try {
     fs.mkdirSync(dataDir, { recursive: true });
     let watchDebounce = null;
     watcher = fs.watch(dataDir, (_ev, filename) => {
-      if (filename && !String(filename).startsWith('state.json')) return;
+      if (filename && !String(filename).startsWith('overrides.json')) return;
       if (watchDebounce) clearTimeout(watchDebounce);
       watchDebounce = setTimeout(() => {
         watchDebounce = null;
-        void cdp.pushNow(currentSnapshot);
+        if (!stopped) void cdp.pushNow(currentSnapshot);
       }, 120);
     });
-  } catch {}
+  } catch (err) {
+    appendDiagnostic({ code: 'overrides_watch_error', detail: err?.message || String(err) }, dataDir);
+  }
 
-  reconcileTimer = setInterval(runReconcile, 15_000);
-  reconcileTimer.unref?.();
+  const initialSettings = readOverrides(dataDir).settings;
+  const diskScanMs = opts.diskScanIntervalMs || initialSettings.diskScanIntervalMs || 15_000;
+  const gitRefreshMs = opts.gitRefreshIntervalMs || initialSettings.gitRefreshIntervalMs || 60_000;
 
-  gitTimer = setInterval(() => { void refreshGit('', false); }, 30_000);
+  diskScanTimer = setInterval(() => {
+    try {
+      hostScanned = scanLocalHostWorkspaces(appDataDir);
+      void cdp.pushNow(currentSnapshot);
+    } catch (err) {
+      appendDiagnostic({ code: 'disk_scan_error', detail: err?.message || String(err) }, dataDir);
+    }
+  }, diskScanMs);
+  diskScanTimer.unref?.();
+
+  gitTimer = setInterval(() => {
+    void refreshGit('', false);
+  }, gitRefreshMs);
   gitTimer.unref?.();
 
   return {
     auxServer,
     cdp,
+    getSnapshot: currentSnapshot,
     async stop() {
+      stopped = true;
       if (watcher) {
         try { watcher.close(); } catch {}
         watcher = null;
       }
-      if (reconcileTimer) clearInterval(reconcileTimer);
-      if (gitTimer) clearInterval(gitTimer);
+      if (diskScanTimer) { clearInterval(diskScanTimer); diskScanTimer = null; }
+      if (gitTimer) { clearInterval(gitTimer); gitTimer = null; }
       await cdp.stop();
       if (auxServer) await auxServer.close();
     }

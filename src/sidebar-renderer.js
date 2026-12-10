@@ -32,7 +32,15 @@ function extractConvIdFromRow(row) {
   return m ? decodeURIComponent(m[1]) : '';
 }
 
-export function createSidebarRenderer(doc, { sendAction = () => {}, globalObj = globalThis } = {}) {
+function isTrustedUserEvent(ev) {
+  return Boolean(ev && ev.isTrusted === true);
+}
+
+export function createSidebarRenderer(doc, {
+  sendAction = () => {},
+  globalObj = globalThis,
+  heartbeatTtlMs = 35_000
+} = {}) {
   if (typeof globalObj.__ptmodSidebarProgressDispose === 'function') {
     try { globalObj.__ptmodSidebarProgressDispose(); } catch {}
   }
@@ -42,6 +50,23 @@ export function createSidebarRenderer(doc, { sendAction = () => {}, globalObj = 
   let activeFloat = null;
   let hoverTimer = null;
   let observer = null;
+  let lastHeartbeatMs = Date.now();
+  let watchdogTimer = null;
+
+  function heartbeat() {
+    if (!disposed) lastHeartbeatMs = Date.now();
+  }
+
+  if (Number.isFinite(heartbeatTtlMs) && heartbeatTtlMs > 0) {
+    const checkMs = Math.max(20, Math.min(5000, Math.floor(heartbeatTtlMs / 3)));
+    watchdogTimer = setInterval(() => {
+      if (disposed) return;
+      if (Date.now() - lastHeartbeatMs >= heartbeatTtlMs) {
+        dispose();
+      }
+    }, checkMs);
+    watchdogTimer.unref?.();
+  }
 
   function el(tag, attrs, ...children) {
     const node = doc.createElement(tag);
@@ -56,13 +81,27 @@ export function createSidebarRenderer(doc, { sendAction = () => {}, globalObj = 
     for (const ch of children.flat()) {
       if (ch === null || ch === undefined || ch === false) continue;
       if (typeof ch === 'string') {
-        const spanOrText = typeof doc.createTextNode === 'function' ? doc.createTextNode(ch) : (() => { const s = doc.createElement('span'); s.textContent = ch; return s; })();
-        node.appendChild(spanOrText);
+        const textNode = typeof doc.createTextNode === 'function'
+          ? doc.createTextNode(ch)
+          : (() => { const s = doc.createElement('span'); s.textContent = ch; return s; })();
+        node.appendChild(textNode);
       } else {
         node.appendChild(ch);
       }
     }
     return node;
+  }
+
+  function trustedBtn(label, handler) {
+    return el('button', {
+      className: 'ptmod-sp-btn',
+      onClick: (ev) => {
+        if (!isTrustedUserEvent(ev)) return;
+        ev.stopPropagation?.();
+        ev.preventDefault?.();
+        handler(ev);
+      }
+    }, label);
   }
 
   function ensureStyle() {
@@ -106,25 +145,31 @@ export function createSidebarRenderer(doc, { sendAction = () => {}, globalObj = 
   }
 
   function buildProjectFloatContent(hid, proj, interactive) {
+    const summaryText = `内部任务汇总：已完成 ${proj.completedTaskCount || 0} 个 · 还差 ${proj.remainingTaskCount || 0} 个`
+      + (proj.unknownTaskCount > 0 ? ` · 待确认 ${proj.unknownTaskCount} 个` : '');
+
     const frag = el('div', null,
       el('div', { className: 'ptmod-sp-float-title' }, proj.displayName || proj.workspaceKey),
       el('div', { className: 'ptmod-sp-float-sub' }, proj.workspacePath || ''),
-      el('div', { className: 'ptmod-sp-float-item' },
-        `内部任务汇总：已完成 ${proj.completedTaskCount || 0} 个 · 还差 ${proj.remainingTaskCount || 0} 个`
-      )
+      el('div', { className: 'ptmod-sp-float-item' }, summaryText)
     );
+
+    if (proj.projectOverrideSuspendedReason) {
+      frag.appendChild(el('div', { className: 'ptmod-sp-float-sub' }, proj.projectOverrideSuspendedReason));
+    }
 
     const unfinished = (proj.tasks || []).filter((t) => !t.archived && t.effectiveStatus !== 'completed' && t.effectiveStatus !== 'idle');
     if (unfinished.length > 0) {
       const sec = el('div', { className: 'ptmod-sp-float-sec' },
-        el('div', { className: 'ptmod-sp-float-title' }, '未完成内部任务')
+        el('div', { className: 'ptmod-sp-float-title' }, '未完成 / 待确认任务')
       );
       for (const t of unfinished.slice(0, 6)) {
         const parts = [t.badge?.text || t.effectiveStatus, t.title || t.taskKey];
-        if (t.totalSteps > 0) parts.push(`(完${t.completedSteps}/共${t.totalSteps}, 剩${t.remainingSteps})`);
+        if (t.totalSteps > 0) {
+          parts.push(`(完${t.completedSteps}/共${t.totalSteps}, 剩${t.remainingSteps}${t.skippedSteps > 0 ? `, 跳${t.skippedSteps}` : ''})`);
+        }
         if (t.conditionNote) parts.push(`条件: ${t.conditionNote}`);
-        if (t.failureDetail) parts.push(`原因: ${t.failureDetail}`);
-        if (t.nextAction) parts.push(`下一步: ${t.nextAction}`);
+        if (t.errorDetail) parts.push(`异常: ${t.errorDetail}`);
         sec.appendChild(el('div', { className: 'ptmod-sp-float-item' }, parts.join(' · ')));
       }
       frag.appendChild(sec);
@@ -150,11 +195,11 @@ export function createSidebarRenderer(doc, { sendAction = () => {}, globalObj = 
 
     if (interactive) {
       const btns = el('div', { className: 'ptmod-sp-btn-row' },
-        el('button', { className: 'ptmod-sp-btn', onClick: () => { sendAction({ type: 'set_manual_status', hid, status: 'completed' }); closeFloat(); } }, '✓ 标记完成'),
-        el('button', { className: 'ptmod-sp-btn', onClick: () => { sendAction({ type: 'clear_manual_override', hid }); closeFloat(); } }, '恢复自动'),
-        el('button', { className: 'ptmod-sp-btn', onClick: () => { sendAction({ type: 'refresh_git', hid }); closeFloat(); } }, '刷新 Git'),
-        el('button', { className: 'ptmod-sp-btn', onClick: () => { sendAction({ type: 'set_ignored', hid, ignored: true }); closeFloat(); } }, '忽略项目'),
-        el('button', { className: 'ptmod-sp-btn', onClick: () => closeFloat() }, '关闭')
+        trustedBtn('✓ 标记完成', () => { sendAction({ type: 'set_project_override', hid, status: 'completed' }); closeFloat(); }),
+        trustedBtn('恢复自动', () => { sendAction({ type: 'clear_project_override', hid }); closeFloat(); }),
+        trustedBtn('刷新 Git', () => { sendAction({ type: 'refresh_git', hid }); closeFloat(); }),
+        trustedBtn('忽略项目', () => { sendAction({ type: 'set_ignored', hid, ignored: true }); closeFloat(); }),
+        trustedBtn('关闭', () => closeFloat())
       );
       frag.appendChild(btns);
     }
@@ -166,24 +211,24 @@ export function createSidebarRenderer(doc, { sendAction = () => {}, globalObj = 
       el('div', { className: 'ptmod-sp-float-title' }, task.title || task.taskKey),
       el('div', { className: 'ptmod-sp-float-item' },
         `状态：${task.badge?.text || task.effectiveStatus}` +
-        (task.totalSteps > 0 ? `（已完成 ${task.completedSteps} 步，还差 ${task.remainingSteps} 步）` : '')
+        (task.totalSteps > 0
+          ? `（已完成 ${task.completedSteps} 步，还差 ${task.remainingSteps} 步${task.skippedSteps > 0 ? `，已跳过 ${task.skippedSteps} 步` : ''}）`
+          : '')
       )
     );
     if (task.currentStepTitle) frag.appendChild(el('div', { className: 'ptmod-sp-float-item' }, `当前步骤：${task.currentStepTitle}`));
     if (task.conditionNote) frag.appendChild(el('div', { className: 'ptmod-sp-float-item' }, `需满足条件：${task.conditionNote}`));
-    if (task.failureDetail) frag.appendChild(el('div', { className: 'ptmod-sp-float-item' }, `异常/兜底原因：${task.failureDetail}`));
-    if (task.nextAction) frag.appendChild(el('div', { className: 'ptmod-sp-float-item' }, `下一步：${task.nextAction}`));
-    if (Array.isArray(task.lastTouchedFiles) && task.lastTouchedFiles.length > 0) {
-      frag.appendChild(el('div', { className: 'ptmod-sp-float-sub' }, `最近改动：${task.lastTouchedFiles.join(', ')}`));
-    }
+    if (task.errorDetail) frag.appendChild(el('div', { className: 'ptmod-sp-float-item' }, `异常原因：${task.errorDetail}`));
+    if (task.staleSteps) frag.appendChild(el('div', { className: 'ptmod-sp-float-sub' }, '日志较长，正在后台补扫最新步骤（当前展示最近缓存步数）'));
     if (interactive) {
       const cid = task.conversationId || task.taskKey;
       frag.appendChild(el('div', { className: 'ptmod-sp-btn-row' },
-        el('button', { className: 'ptmod-sp-btn', onClick: () => { sendAction({ type: 'set_manual_status', conversationId: cid, taskKey: task.taskKey, status: 'completed' }); closeFloat(); } }, '✓ 完成'),
-        el('button', { className: 'ptmod-sp-btn', onClick: () => { sendAction({ type: 'set_manual_status', conversationId: cid, taskKey: task.taskKey, status: 'needs_condition', conditionNote: '等待前置条件满足' }); closeFloat(); } }, '⏳ 待条件'),
-        el('button', { className: 'ptmod-sp-btn', onClick: () => { sendAction({ type: 'set_manual_status', conversationId: cid, taskKey: task.taskKey, status: 'crashed' }); closeFloat(); } }, '✕ 异常'),
-        el('button', { className: 'ptmod-sp-btn', onClick: () => { sendAction({ type: 'set_task_archived', conversationId: cid, taskKey: task.taskKey, archived: true }); closeFloat(); } }, '归档'),
-        el('button', { className: 'ptmod-sp-btn', onClick: () => closeFloat() }, '关闭')
+        trustedBtn('✓ 完成', () => { sendAction({ type: 'set_task_override', conversationId: cid, status: 'completed', currentTotalSteps: task.totalSteps || 0 }); closeFloat(); }),
+        trustedBtn('⏳ 待条件', () => { sendAction({ type: 'set_task_override', conversationId: cid, status: 'needs_condition', currentCompletedSteps: task.completedSteps || 0, currentTotalSteps: task.totalSteps || 0, conditionNote: '等待前置条件满足' }); closeFloat(); }),
+        trustedBtn('✕ 异常', () => { sendAction({ type: 'set_task_override', conversationId: cid, status: 'crashed', currentCompletedSteps: task.completedSteps || 0, currentTotalSteps: task.totalSteps || 0 }); closeFloat(); }),
+        trustedBtn('恢复自动', () => { sendAction({ type: 'clear_task_override', conversationId: cid }); closeFloat(); }),
+        trustedBtn('归档', () => { sendAction({ type: 'set_task_archived', conversationId: cid, archived: true }); closeFloat(); }),
+        trustedBtn('关闭', () => closeFloat())
       ));
     }
     return frag;
@@ -198,8 +243,9 @@ export function createSidebarRenderer(doc, { sendAction = () => {}, globalObj = 
     if (onLeave) pill.addEventListener('mouseleave', onLeave);
     if (onClick) {
       pill.addEventListener('click', (ev) => {
-        ev?.stopPropagation?.();
-        ev?.preventDefault?.();
+        if (!isTrustedUserEvent(ev)) return;
+        ev.stopPropagation?.();
+        ev.preventDefault?.();
         onClick(ev, pill);
       });
     }
@@ -234,7 +280,7 @@ export function createSidebarRenderer(doc, { sendAction = () => {}, globalObj = 
     };
 
     if (proj.progressBadge?.visible) {
-      const isLive = proj.headlineStatus === 'running' || proj.headlineStatus === 'running_continuation' || proj.headlineStatus === 'awaiting_continuation';
+      const isLive = proj.headlineStatus === 'running';
       wrap.appendChild(makePill(proj.progressBadge.text, proj.progressBadge.tone, isLive, onEnter, onLeave, onClick));
     }
 
@@ -256,7 +302,7 @@ export function createSidebarRenderer(doc, { sendAction = () => {}, globalObj = 
       'data-agy-ext-root': EXT_ROOT_ID,
       'data-ptmod-sp-role': 'task-badge'
     });
-    const isLive = task.effectiveStatus === 'running' || task.effectiveStatus === 'running_continuation' || task.effectiveStatus === 'awaiting_continuation';
+    const isLive = Boolean(task.isLive && task.effectiveStatus === 'running');
     const onEnter = () => {
       if (activeFloat?.getAttribute('data-ptmod-sp-popover') === 'true') return;
       mountFloat(wrap, buildTaskFloatContent(task, false), false);
@@ -274,6 +320,7 @@ export function createSidebarRenderer(doc, { sendAction = () => {}, globalObj = 
 
   function applySnapshot(snapshot) {
     if (disposed || !snapshot) return;
+    heartbeat();
     lastSnapshot = snapshot;
     ensureStyle();
 
@@ -321,10 +368,7 @@ export function createSidebarRenderer(doc, { sendAction = () => {}, globalObj = 
     let scheduled = false;
     observer = new globalObj.MutationObserver((records) => {
       if (disposed || !lastSnapshot || scheduled) return;
-      const relevant = records.some((r) => {
-        const target = r.target;
-        return !target?.closest?.(`[data-agy-ext-root="${EXT_ROOT_ID}"]`);
-      });
+      const relevant = records.some((r) => !r.target?.closest?.(`[data-agy-ext-root="${EXT_ROOT_ID}"]`));
       if (!relevant) return;
       scheduled = true;
       setTimeout(() => {
@@ -338,15 +382,20 @@ export function createSidebarRenderer(doc, { sendAction = () => {}, globalObj = 
   }
 
   function dispose() {
+    if (disposed) return;
     disposed = true;
     closeFloat();
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
     if (observer) {
       try { observer.disconnect(); } catch {}
       observer = null;
     }
     doc.removeEventListener('click', onDocClick);
-    const nodes = doc.querySelectorAll(`[data-agy-ext-root="${EXT_ROOT_ID}"]`);
-    for (const n of nodes) n.remove();
+    for (const n of doc.querySelectorAll(`[data-agy-ext-root="${EXT_ROOT_ID}"]`)) n.remove();
+    for (const h of doc.querySelectorAll('[data-ptmod-sp-hid]')) h.removeAttribute('data-ptmod-sp-hid');
     const style = doc.getElementById(STYLE_ID);
     if (style) style.remove();
     if (globalObj.__ptmodSidebarProgressDispose === dispose) {
@@ -355,5 +404,5 @@ export function createSidebarRenderer(doc, { sendAction = () => {}, globalObj = 
   }
 
   globalObj.__ptmodSidebarProgressDispose = dispose;
-  return { applySnapshot, dispose };
+  return { applySnapshot, heartbeat, dispose, getState: () => ({ disposed, lastHeartbeatMs }) };
 }

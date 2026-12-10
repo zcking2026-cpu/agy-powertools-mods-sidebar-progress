@@ -41,7 +41,6 @@ function renderAuxClientScript() {
   const params = new URLSearchParams(location.search);
   const token = params.get('token') || '';
   const root = document.getElementById('app');
-  let latestSnapshot = null;
 
   function el(tag, attrs, ...children) {
     const node = document.createElement(tag);
@@ -78,6 +77,79 @@ function renderAuxClientScript() {
     await refresh();
   }
 
+  function renderTaskRow(proj, t, isArchived) {
+    const cid = t.conversationId || t.taskKey || '';
+    const detailParts = [];
+    if (t.totalSteps > 0) {
+      let stepMsg = '步骤 ' + (t.completedSteps || 0) + '/' + t.totalSteps + '，剩余 ' + (t.remainingSteps || 0) + ' 步';
+      if (t.skippedSteps > 0) stepMsg += '（跳过 ' + t.skippedSteps + ' 步）';
+      detailParts.push(stepMsg);
+    }
+    if (t.currentStepTitle) detailParts.push('当前: ' + t.currentStepTitle);
+    if (t.conditionNote) detailParts.push('待满足条件: ' + t.conditionNote);
+    if (t.errorDetail) detailParts.push('异常: ' + t.errorDetail);
+    if (t.staleSteps) detailParts.push('历史缓存步骤');
+    if (t.taskOverrideSuspendedReason) detailParts.push('原手工完成已因新进展自动挂起');
+
+    const btnRow = isArchived
+      ? el('div', { className: 'btn-row' },
+          el('button', {
+            onClick: () => sendAction({ type: 'set_task_archived', workspacePath: proj.workspacePath, conversationId: cid, archived: false })
+          }, '恢复显示')
+        )
+      : el('div', { className: 'btn-row' },
+          el('button', {
+            onClick: () => sendAction({
+              type: 'set_task_override',
+              workspacePath: proj.workspacePath,
+              conversationId: cid,
+              status: 'completed',
+              currentTotalSteps: t.totalSteps || 0
+            })
+          }, '✓ 完成'),
+          el('button', {
+            onClick: () => sendAction({
+              type: 'set_task_override',
+              workspacePath: proj.workspacePath,
+              conversationId: cid,
+              status: 'needs_condition',
+              currentTotalSteps: t.totalSteps || 0,
+              currentCompletedSteps: t.completedSteps || 0,
+              conditionNote: prompt('请输入需要满足的条件：', t.conditionNote || '') || '等待前置条件满足'
+            })
+          }, '⏳ 待条件'),
+          el('button', {
+            onClick: () => sendAction({
+              type: 'set_task_override',
+              workspacePath: proj.workspacePath,
+              conversationId: cid,
+              status: 'crashed',
+              currentTotalSteps: t.totalSteps || 0,
+              currentCompletedSteps: t.completedSteps || 0
+            })
+          }, '✕ 异常'),
+          (t.overrideActive || t.taskOverride)
+            ? el('button', {
+                onClick: () => sendAction({ type: 'clear_task_override', workspacePath: proj.workspacePath, conversationId: cid })
+              }, '恢复自动')
+            : null,
+          el('button', {
+            onClick: () => sendAction({ type: 'set_task_archived', workspacePath: proj.workspacePath, conversationId: cid, archived: true })
+          }, '归档')
+        );
+
+    return el('div', { className: 'task-row' + (isArchived ? ' is-archived' : '') },
+      el('div', { className: 'task-top' },
+        el('span', { className: 'task-name' }, t.title || cid),
+        t.badge && t.badge.visible
+          ? el('span', { className: 'pill tone-' + t.badge.tone }, t.badge.text)
+          : null
+      ),
+      detailParts.length ? el('div', { className: 'task-meta' }, detailParts.join(' · ')) : null,
+      btnRow
+    );
+  }
+
   function renderProjectCard(proj) {
     const header = el('div', { className: 'card-head' },
       el('div', { className: 'card-title-wrap' },
@@ -92,6 +164,19 @@ function renderAuxClientScript() {
       )
     );
 
+    const summaryParts = [];
+    if ((proj.totalVisibleTasks || 0) > 0) {
+      summaryParts.push('任务统计: 已完成 ' + (proj.completedTaskCount || 0) + ' · 未完成 ' + (proj.remainingTaskCount || 0));
+      if ((proj.unknownTaskCount || 0) > 0) summaryParts.push('待确认 ' + proj.unknownTaskCount);
+    }
+    if (proj.projectOverrideSuspendedReason) {
+      summaryParts.push('提示: 原项目完成标记已因后续新活动自动恢复为实时状态');
+    }
+
+    const summaryLine = summaryParts.length
+      ? el('div', { className: 'meta-line' }, summaryParts.join(' | '))
+      : null;
+
     const gitLine = proj.git
       ? el('div', { className: 'meta-line' },
           'Git: ' + (proj.git.branch || '-') +
@@ -103,46 +188,32 @@ function renderAuxClientScript() {
       : null;
 
     const actions = el('div', { className: 'btn-row' },
-      el('button', { onClick: () => sendAction({ type: 'set_manual_status', workspacePath: proj.workspacePath, status: 'completed' }) }, '✓ 标已完成'),
-      proj.hasManualOverride
-        ? el('button', { onClick: () => sendAction({ type: 'clear_manual_override', workspacePath: proj.workspacePath }) }, '恢复自动')
+      el('button', { onClick: () => sendAction({ type: 'set_project_override', workspacePath: proj.workspacePath, status: 'completed' }) }, '✓ 标已完成'),
+      (proj.hasManualOverride || proj.manualOverride)
+        ? el('button', { onClick: () => sendAction({ type: 'clear_project_override', workspacePath: proj.workspacePath }) }, '恢复自动')
         : null,
       el('button', { onClick: () => api('/api/refresh-git', 'POST', { workspacePath: proj.workspacePath }).then(refresh) }, '刷新 Git'),
       el('button', { onClick: () => sendAction({ type: 'set_ignored', workspacePath: proj.workspacePath, ignored: !proj.ignored }) }, proj.ignored ? '恢复追踪' : '忽略项目')
     );
 
-    const taskList = el('div', { className: 'task-list' },
-      (proj.tasks || []).filter((t) => !t.archived).map((t) => {
-        const detailParts = [];
-        if (t.totalSteps > 0) detailParts.push('完成 ' + t.completedSteps + ' 步，还差 ' + t.remainingSteps + ' 步');
-        if (t.currentStepTitle) detailParts.push('当前: ' + t.currentStepTitle);
-        if (t.conditionNote) detailParts.push('待满足条件: ' + t.conditionNote);
-        if (t.failureDetail) detailParts.push('原因: ' + t.failureDetail);
-        if (t.nextAction) detailParts.push('下一步: ' + t.nextAction);
+    const visibleTasks = (proj.tasks || []).filter((t) => !t.archived);
+    const archivedTasks = (proj.tasks || []).filter((t) => t.archived);
 
-        return el('div', { className: 'task-row' },
-          el('div', { className: 'task-top' },
-            el('span', { className: 'task-name' }, t.title || t.taskKey),
-            t.badge && t.badge.visible
-              ? el('span', { className: 'pill tone-' + t.badge.tone }, t.badge.text)
-              : null
-          ),
-          detailParts.length ? el('div', { className: 'task-meta' }, detailParts.join(' · ')) : null,
-          el('div', { className: 'btn-row' },
-            el('button', { onClick: () => sendAction({ type: 'set_manual_status', workspacePath: proj.workspacePath, taskKey: t.taskKey, status: 'completed' }) }, '✓ 完成'),
-            el('button', { onClick: () => sendAction({ type: 'set_manual_status', workspacePath: proj.workspacePath, taskKey: t.taskKey, status: 'needs_condition', conditionNote: prompt('请输入需要满足的条件：', t.conditionNote || '') || '等待前置条件满足' }) }, '⏳ 待条件'),
-            el('button', { onClick: () => sendAction({ type: 'set_manual_status', workspacePath: proj.workspacePath, taskKey: t.taskKey, status: 'crashed' }) }, '✕ 异常'),
-            el('button', { onClick: () => sendAction({ type: 'set_task_archived', workspacePath: proj.workspacePath, taskKey: t.taskKey, archived: true }) }, '归档')
-          )
-        );
-      })
-    );
+    const taskList = visibleTasks.length > 0
+      ? el('div', { className: 'task-list' }, visibleTasks.map((t) => renderTaskRow(proj, t, false)))
+      : null;
 
-    return el('section', { className: 'card' + (proj.ignored ? ' is-ignored' : '') }, header, gitLine, actions, taskList);
+    const archivedSection = archivedTasks.length > 0
+      ? el('details', { className: 'archived-box' },
+          el('summary', null, '已归档任务 (' + archivedTasks.length + ')'),
+          el('div', { className: 'task-list' }, archivedTasks.map((t) => renderTaskRow(proj, t, true)))
+        )
+      : null;
+
+    return el('section', { className: 'card' + (proj.ignored ? ' is-ignored' : '') }, header, summaryLine, gitLine, actions, taskList, archivedSection);
   }
 
   function render(snap) {
-    latestSnapshot = snap;
     while (root.firstChild) root.removeChild(root.firstChild);
 
     const addInput = el('input', { type: 'text', placeholder: '输入本地项目目录路径（如 D:\\\\Project\\\\demo）', className: 'path-input' });
@@ -153,15 +224,20 @@ function renderAuxClientScript() {
         await sendAction({ type: 'register_workspace', workspacePath: val });
         addInput.value = '';
       }
-    }, '+ 添加目录');
+    }, '+ 添加本地项目目录');
+
+    const cdpBadgeText = snap.cdpStatus?.connected
+      ? ('左侧栏已挂载 (CDP' + (snap.capabilities?.hasStore === false ? ' · 降级' : '') + ')')
+      : 'Aux 独立模式 (无 CDP)';
 
     const topBar = el('header', { className: 'topbar' },
       el('div', { className: 'topbar-row' },
         el('h1', null, '项目进度与 GitHub 同步'),
-        el('span', { className: 'pill ' + (snap.cdpStatus?.connected ? 'tone-success' : 'tone-warning') },
-          snap.cdpStatus?.connected ? '左侧栏已挂载 (CDP)' : 'Aux 独立模式 (无 CDP)'
-        )
+        el('span', { className: 'pill ' + (snap.cdpStatus?.connected ? 'tone-success' : 'tone-warning') }, cdpBadgeText)
       ),
+      snap.noCdpNotice
+        ? el('div', { className: 'notice-banner' }, snap.noCdpNotice)
+        : null,
       el('div', { className: 'topbar-row' },
         addInput,
         addBtn,
@@ -172,25 +248,17 @@ function renderAuxClientScript() {
         el('label', null,
           el('input', {
             type: 'checkbox',
-            checked: snap.settings?.enforceStopCheckpoint !== false ? 'checked' : null,
-            onChange: (e) => sendAction({ type: 'update_settings', settings: { enforceStopCheckpoint: e.target.checked } })
-          }),
-          ' Stop 强制补记进度'
-        ),
-        el('label', null,
-          el('input', {
-            type: 'checkbox',
             checked: snap.settings?.showConversationBadges !== false ? 'checked' : null,
             onChange: (e) => sendAction({ type: 'update_settings', settings: { showConversationBadges: e.target.checked } })
           }),
-          ' 显示内部任务行徽标'
+          ' 左侧栏显示内部任务行徽标'
         )
       )
     );
 
     const list = el('main', { className: 'list' },
       (snap.projects || []).length === 0
-        ? el('div', { className: 'empty' }, '暂无已发现项目，请在上方添加本地目录或在任意项目发起会话。')
+        ? el('div', { className: 'empty' }, '暂无已发现项目，请在上方添加本地项目目录或在任意项目发起会话。')
         : snap.projects.map(renderProjectCard)
     );
 
@@ -226,6 +294,7 @@ function renderAuxHtml() {
   .topbar { display: flex; flex-direction: column; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid var(--border, #2b303b); margin-bottom: 12px; }
   .topbar-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .settings-row { display: flex; gap: 14px; font-size: 12px; opacity: 0.9; }
+  .notice-banner { font-size: 12px; line-height: 1.45; padding: 7px 10px; border-radius: 6px; background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.35); color: #fcd34d; }
   h1 { font-size: 15px; margin: 0; flex: 1; }
   .path-input { flex: 1; min-width: 180px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border, #323846); background: var(--card, #1a1d24); color: inherit; }
   button { padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border, #323846); background: var(--card, #1f2430); color: inherit; cursor: pointer; font-size: 12px; }
@@ -249,9 +318,12 @@ function renderAuxHtml() {
   .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
   .task-list { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; padding-top: 6px; border-top: 1px dashed var(--border, #2b303b); }
   .task-row { display: flex; flex-direction: column; gap: 4px; padding: 6px; border-radius: 6px; background: rgba(255,255,255,0.02); }
+  .task-row.is-archived { opacity: 0.68; }
   .task-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
   .task-name { font-weight: 500; }
   .task-meta { font-size: 11px; color: var(--muted-foreground, #9aa3b8); }
+  .archived-box { margin-top: 4px; font-size: 12px; color: var(--muted-foreground, #9aa3b8); }
+  .archived-box summary { cursor: pointer; }
   .empty { text-align: center; padding: 24px; color: var(--muted-foreground, #8b93a6); }
 </style>
 </head>
