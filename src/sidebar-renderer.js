@@ -32,8 +32,7 @@ const STYLESHEET = `
   --ptmod-sp-proj-bg:color-mix(in srgb,var(--primary,#60a5fa) 12%,var(--sidebar-accent,var(--secondary,#1e2330)));
   background-color:var(--ptmod-sp-proj-bg);
   border-radius:7px;
-  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--primary,#60a5fa) 16%,var(--sidebar-border,var(--border,rgba(148,163,184,0.16))));
-  transition:background-color .15s ease
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--primary,#60a5fa) 16%,var(--sidebar-border,var(--border,rgba(148,163,184,0.16))))
 }
 [data-testid="project-header-container"][data-ptmod-sp-project-row="true"]:hover,
 [data-testid="project-header"][data-ptmod-sp-project-row="true"]:hover{
@@ -521,11 +520,14 @@ export function createSidebarRenderer(doc, {
     return node;
   }
 
-  // Native Lucide-matched monochrome outline folder + subtle top-right status dot
-  function buildFolderIconSvg(dotTone, showDot) {
+  // Native Lucide-matched monochrome outline folder (closed vs open) + subtle top-right status dot
+  function buildFolderIconSvg(dotTone, showDot, isExpanded = false) {
+    const folderPath = isExpanded
+      ? 'M2 12.2V4.5A1.25 1.25 0 0 1 3.25 3.25h2.55c.35 0 .68.16.9.43l.6.73c.18.22.45.34.73.34h3.97A1.2 1.2 0 0 1 13.2 5.95V7M2.15 12.3l1.35-4.35A1.1 1.1 0 0 1 4.55 7.2h8.75a.9.9 0 0 1 .86 1.16l-1.15 3.85A1.2 1.2 0 0 1 11.86 13H3.2a1.1 1.1 0 0 1-1.05-.7Z'
+      : 'M2 4.5A1.25 1.25 0 0 1 3.25 3.25h2.65c.35 0 .68.16.9.43l.64.78c.18.22.45.35.74.35h4.57A1.25 1.25 0 0 1 14 6.06v5.69A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75Z';
     const kids = [
       svgEl('path', {
-        d: 'M2 4.5A1.25 1.25 0 0 1 3.25 3.25h2.65c.35 0 .68.16.9.43l.64.78c.18.22.45.35.74.35h4.57A1.25 1.25 0 0 1 14 6.06v5.69A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75Z',
+        d: folderPath,
         fill: 'none',
         stroke: 'currentColor',
         'stroke-width': '1.5',
@@ -547,6 +549,7 @@ export function createSidebarRenderer(doc, {
       height: '15',
       viewBox: '0 0 16 16',
       fill: 'none',
+      'data-ptmod-sp-folder-state': isExpanded ? 'open' : 'closed',
       'aria-hidden': 'true'
     }, ...kids);
   }
@@ -1038,8 +1041,12 @@ export function createSidebarRenderer(doc, {
     const folderSvg = replaceNativeIcons ? findProjectFolderIcon(headerEl) : null;
     syncHiddenNativeNodes(headerEl, replaceNativeIcons ? [folderSvg] : []);
 
-    // Reconcile folder icon independently of trailing badges
-    const iconSig = replaceNativeIcons ? (showDot ? dotTone : 'plain') : 'off';
+    // Reconcile folder icon independently of trailing badges (reacting to open/closed expand state at Frame 0)
+    const isExpanded = headerEl.getAttribute?.('aria-expanded') === 'true'
+      || surfaceEl.getAttribute?.('aria-expanded') === 'true'
+      || headerEl.getAttribute?.('data-state') === 'open'
+      || surfaceEl.getAttribute?.('data-state') === 'open';
+    const iconSig = replaceNativeIcons ? `${showDot ? dotTone : 'plain'}|${isExpanded ? 'open' : 'closed'}` : 'off';
     const existingSlot = headerEl.querySelector('.ptmod-sp-folder-slot');
     if (!replaceNativeIcons) {
       if (existingSlot) existingSlot.remove();
@@ -1052,7 +1059,7 @@ export function createSidebarRenderer(doc, {
         'data-ptmod-sp-role': 'project-icon',
         'data-ptmod-sp-icon-sig': iconSig,
         'aria-hidden': 'true'
-      }, buildFolderIconSvg(dotTone, showDot));
+      }, buildFolderIconSvg(dotTone, showDot, isExpanded));
       mount.parent.insertBefore(slot, mount.before);
     }
 
@@ -1095,6 +1102,7 @@ export function createSidebarRenderer(doc, {
           true,
           {
             kind: 'project',
+            anchorEl: headerEl,
             hid: ctx.hid,
             workspaceKey: ctx.proj.workspaceKey,
             mappingRevision: Number.isInteger(ctx.mappingRevision) ? ctx.mappingRevision : 0
@@ -1177,6 +1185,7 @@ export function createSidebarRenderer(doc, {
         true,
         {
           kind: 'task',
+          anchorEl: rowEl,
           conversationId: ctx.task.conversationId || ctx.task.taskKey,
           workspaceKey: ctx.task.workspaceKey || ''
         }
@@ -1247,11 +1256,48 @@ export function createSidebarRenderer(doc, {
     }
   }
 
+  function validateActiveFloat(snapshot) {
+    if (!activeFloat || !activeFloatTarget) return;
+    const anchor = activeFloatTarget.anchorEl;
+    if (anchor && doc.body && typeof doc.body.contains === 'function' && !doc.body.contains(anchor)) {
+      closeFloat();
+      return;
+    }
+    if (activeFloatTarget.kind === 'project') {
+      if (anchor) {
+        const liveHid = anchor.getAttribute?.('data-ptmod-sp-hid') || '';
+        if (!anchor.matches?.('[data-testid="project-header"]') || liveHid !== activeFloatTarget.hid) {
+          closeFloat();
+          return;
+        }
+      }
+      const current = snapshot?.headersByHid?.[activeFloatTarget.hid];
+      if (!current || current.ignored || current.workspaceKey !== activeFloatTarget.workspaceKey) {
+        closeFloat();
+      } else if (Number.isInteger(snapshot?.mappingRevision)) {
+        activeFloatTarget.mappingRevision = snapshot.mappingRevision;
+      }
+    } else if (activeFloatTarget.kind === 'task') {
+      if (anchor) {
+        const liveCid = extractConvIdFromRow(anchor);
+        if (!liveCid || liveCid !== activeFloatTarget.conversationId) {
+          closeFloat();
+          return;
+        }
+      }
+      const current = snapshot?.tasksByConversationId?.[activeFloatTarget.conversationId];
+      if (!current || current.workspaceKey !== activeFloatTarget.workspaceKey) {
+        closeFloat();
+      }
+    }
+  }
+
   function renderDOM() {
     if (disposed || !lastSnapshot) return;
     isRendering = true;
     try {
       const snapshot = lastSnapshot;
+      validateActiveFloat(snapshot);
       const mappingRevision = Number.isInteger(snapshot.mappingRevision) ? snapshot.mappingRevision : 0;
       const tintSidebarRows = snapshot.settings?.tintSidebarRows !== false;
       const replaceNativeIcons = snapshot.settings?.replaceNativeIcons !== false;
@@ -1295,10 +1341,12 @@ export function createSidebarRenderer(doc, {
         }
       }
 
-      // Prune & restore any tracked nodes that were detached from the document without leaking memory
+      // Prune & restore any tracked nodes that detached OR lost their host role selector (e.g. data-testid recycled to placeholder)
       if (doc.body && typeof doc.body.contains === 'function') {
         for (const h of [...decoratedHeaders]) {
-          if (!doc.body.contains(h)) restoreProjectHeader(h);
+          if (!doc.body.contains(h) || !h.matches?.('[data-testid="project-header"]')) {
+            restoreProjectHeader(h);
+          }
         }
         for (const s of [...decoratedSurfaces]) {
           if (!doc.body.contains(s)) {
@@ -1308,7 +1356,9 @@ export function createSidebarRenderer(doc, {
           }
         }
         for (const r of [...decoratedRows]) {
-          if (!doc.body.contains(r)) restoreConversationRow(r);
+          if (!doc.body.contains(r) || !r.matches?.('.agy-sidebar-row')) {
+            restoreConversationRow(r);
+          }
         }
       }
     } finally {
@@ -1322,22 +1372,8 @@ export function createSidebarRenderer(doc, {
     heartbeat();
     lastSnapshot = snapshot;
 
-    // Close open popover immediately if its bound target changed or disappeared
-    if (activeFloat && activeFloatTarget) {
-      if (activeFloatTarget.kind === 'project') {
-        const current = snapshot.headersByHid?.[activeFloatTarget.hid];
-        if (!current || current.workspaceKey !== activeFloatTarget.workspaceKey) {
-          closeFloat();
-        } else if (Number.isInteger(snapshot.mappingRevision)) {
-          activeFloatTarget.mappingRevision = snapshot.mappingRevision;
-        }
-      } else if (activeFloatTarget.kind === 'task') {
-        const current = snapshot.tasksByConversationId?.[activeFloatTarget.conversationId];
-        if (!current || current.workspaceKey !== activeFloatTarget.workspaceKey) {
-          closeFloat();
-        }
-      }
-    }
+    // Close open popover immediately if its bound target or anchor changed or disappeared
+    validateActiveFloat(snapshot);
 
     renderDOM();
   }
@@ -1352,6 +1388,15 @@ export function createSidebarRenderer(doc, {
 
   function getSidebarRoot() {
     return doc.querySelector?.(SIDEBAR_ROOT_SELECTOR) || null;
+  }
+
+  function nodeMatchesOrContainsSidebar(n) {
+    if (!n || typeof n !== 'object') return false;
+    if (n.matches?.(SIDEBAR_ROOT_SELECTOR) || n.querySelector?.(SIDEBAR_ROOT_SELECTOR)) return true;
+    if (decoratedHeaders.has(n) || decoratedRows.has(n) || decoratedSurfaces.has(n)) return true;
+    if (n.matches?.('[data-testid="project-header"], .agy-sidebar-row, [data-ptmod-sp-project-row]')) return true;
+    if (n.querySelector?.('[data-testid="project-header"], .agy-sidebar-row, [data-ptmod-sp-project-row]')) return true;
+    return false;
   }
 
   function isRelevantMutationRecord(r) {
@@ -1376,8 +1421,12 @@ export function createSidebarRenderer(doc, {
         );
         if (!affectsSidebar) return false;
       }
+      return true;
     }
-    return true;
+    if (r.type === 'childList') {
+      return nonOwned.some(nodeMatchesOrContainsSidebar);
+    }
+    return nodeMatchesOrContainsSidebar(r.target);
   }
 
   function onDocClick(ev) {
@@ -1393,7 +1442,6 @@ export function createSidebarRenderer(doc, {
   doc.addEventListener('click', onDocClick);
 
   if (typeof globalObj.MutationObserver === 'function' && doc.body) {
-    let scheduled = false;
     observer = new globalObj.MutationObserver((records) => {
       if (disposed || isRendering || !lastSnapshot) return;
       const relevantRecs = Array.from(records || []).filter(isRelevantMutationRecord);
@@ -1403,15 +1451,17 @@ export function createSidebarRenderer(doc, {
           if (removed && !isOwnedNode(removed)) restoreSubtree(removed);
         }
       }
-      if (scheduled) return;
-      scheduled = true;
-      setTimeout(() => {
-        scheduled = false;
-        if (!disposed && lastSnapshot) renderDOM();
-      }, 80);
+      // Reconcile synchronously in the MutationObserver microtask BEFORE browser paint
+      // so scrolled-in, expanded, collapsed, and recycled virtualizer rows render at Frame 0 with zero flash.
+      renderDOM();
     });
     try {
-      observer.observe(doc.body, { childList: true, subtree: true });
+      observer.observe(doc.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-ptmod-sp-hid', 'data-testid', 'role', 'aria-label', 'data-agy-original-aria-label', 'aria-expanded', 'data-state', 'href']
+      });
     } catch {}
   }
 

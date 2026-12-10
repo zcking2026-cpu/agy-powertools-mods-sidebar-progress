@@ -56,7 +56,9 @@ export function isSafeLocalWorkspacePath(inputPath, platform = process.platform)
   if (!trimmed || trimmed.includes('\0')) return false;
 
   let candidate = trimmed;
+  let fromFileUri = false;
   if (/^file:\/\//i.test(trimmed)) {
+    fromFileUri = true;
     try {
       const parsed = new URL(trimmed);
       if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') {
@@ -69,6 +71,9 @@ export function isSafeLocalWorkspacePath(inputPath, platform = process.platform)
     } catch {
       return false;
     }
+  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(trimmed)) {
+    // Reject non-file URI schemes (e.g. untitled://, vscode-remote://, https://)
+    return false;
   }
 
   if (!candidate || candidate.includes('\0')) return false;
@@ -76,8 +81,11 @@ export function isSafeLocalWorkspacePath(inputPath, platform = process.platform)
   if (/^[/\\]{2}/.test(candidate)) return false;
 
   if (platform === 'win32') {
+    if (fromFileUri && !/^[a-zA-Z]:[/\\]/.test(candidate)) return false;
     const resolved = path.win32.resolve(candidate);
     if (!/^[a-zA-Z]:\\/.test(resolved)) return false;
+  } else if (fromFileUri && !candidate.startsWith('/')) {
+    return false;
   }
   return true;
 }

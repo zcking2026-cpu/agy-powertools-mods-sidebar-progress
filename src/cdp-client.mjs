@@ -11,6 +11,148 @@ export const HEARTBEAT_INTERVAL_MS = 10_000;
 export const HEARTBEAT_TTL_MS = 35_000;
 const ISOLATED_WORLD_NAME = 'agy-sidebar-progress';
 
+function hash64Hex(str) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+}
+
+export function computeStableHeaderHid({ folderUri = '', projectId = '' } = {}, platform = process.platform) {
+  const uri = String(folderUri || '').trim();
+  if (uri) {
+    const decoded = decodeFileUri(uri, platform);
+    const isAbsoluteDecoded = platform === 'win32'
+      ? /^[a-zA-Z]:[/\\]/.test(decoded)
+      : decoded.startsWith('/');
+    if (decoded && isAbsoluteDecoded) {
+      const canonicalKey = normalizeWorkspaceKey(decoded, platform);
+      if (canonicalKey) {
+        return 'ptsp_u_' + hash64Hex(canonicalKey);
+      }
+    }
+  }
+  const pid = String(projectId || '').trim();
+  if (pid) {
+    return 'ptsp_p_' + hash64Hex(pid);
+  }
+  return '';
+}
+
+export function reconcileKnownHeaderMap(prevKnown, snap, nextMap, platform = process.platform) {
+  const authoritativeEmptyOrLive = snap?.capabilities?.projectsReadOk === true;
+  const nextKnown = authoritativeEmptyOrLive ? new Map() : new Map(prevKnown || []);
+  for (const p of snap?.projects || []) {
+    if (!p?.folderUri) continue;
+    const decoded = decodeFileUri(p.folderUri, platform);
+    const workspaceKey = normalizeWorkspaceKey(decoded, platform);
+    if (!workspaceKey) continue;
+    const meta = {
+      projectId: String(p.projectId || ''),
+      workspaceKey,
+      workspacePath: decoded,
+      displayName: p.name || displayNameFromWorkspacePath(decoded, platform),
+      tier: 1
+    };
+    const uriHid = computeStableHeaderHid({ folderUri: p.folderUri }, platform);
+    if (uriHid) nextKnown.set(uriHid, { hid: uriHid, ...meta });
+    if (p.projectId) {
+      const pidHid = computeStableHeaderHid({ projectId: p.projectId }, platform);
+      if (pidHid) nextKnown.set(pidHid, { hid: pidHid, ...meta });
+    }
+  }
+  for (const [hid, meta] of (nextMap || new Map()).entries()) {
+    if (meta?.tier === 1 && !meta.fromProviderFallback && (hid.startsWith('ptsp_u_') || hid.startsWith('ptsp_p_'))) {
+      nextKnown.set(hid, meta);
+    }
+  }
+  return nextKnown;
+}
+
+export function mergeHeaderIdentityMaps(knownHeaderMap, visibleMap, rawHeaders = []) {
+  const combinedMap = new Map(knownHeaderMap || []);
+  for (const [hid, meta] of (visibleMap || new Map()).entries()) {
+    const existing = combinedMap.get(hid);
+    if (existing && existing.tier === 1 && meta?.tier !== 1) {
+      continue;
+    }
+    combinedMap.set(hid, meta);
+  }
+
+  const resolvedHeaders = [];
+  const seenVisibleHids = new Set();
+  for (const h of rawHeaders || []) {
+    const hid = typeof h?.hid === 'string' ? h.hid : '';
+    if (!hid || seenVisibleHids.has(hid)) continue;
+    seenVisibleHids.add(hid);
+    const winner = combinedMap.get(hid);
+    if (winner) resolvedHeaders.push(winner);
+  }
+  for (const [hid, meta] of (visibleMap || new Map()).entries()) {
+    if (!hid || seenVisibleHids.has(hid)) continue;
+    seenVisibleHids.add(hid);
+    resolvedHeaders.push(combinedMap.get(hid) || meta);
+  }
+
+  return { combinedMap, resolvedHeaders };
+}
+
+export function reconcileKnownProjects(prevProjects, snap) {
+  if (snap?.capabilities?.projectsReadOk === true) {
+    return Array.isArray(snap.projects) ? snap.projects.map((p) => ({ ...p })) : [];
+  }
+  if (snap?.capabilities?.projectsReadOk === false) {
+    return Array.isArray(prevProjects) ? prevProjects.map((p) => ({ ...p })) : [];
+  }
+  if (Array.isArray(snap?.projects) && snap.projects.length > 0) {
+    return snap.projects.map((p) => ({ ...p }));
+  }
+  return Array.isArray(prevProjects) ? prevProjects.map((p) => ({ ...p })) : [];
+}
+
+export function reconcileTelemetryHeaderState(
+  prevKnown,
+  snap,
+  baseConversationMap = {},
+  platform = process.platform,
+  prevKnownProjects = []
+) {
+  const knownProjects = reconcileKnownProjects(prevKnownProjects, snap);
+  const effectiveSnap = snap ? { ...snap, projects: knownProjects } : { projects: knownProjects };
+  const convMap = { ...(baseConversationMap || {}) };
+  for (const c of effectiveSnap.conversations || []) {
+    if (c?.id && c?.workspaceUri) {
+      const k = normalizeWorkspaceKey(decodeFileUri(c.workspaceUri, platform), platform);
+      if (k) convMap[c.id] = k;
+    }
+  }
+  const visibleMap = resolveHeaderIdentities(effectiveSnap.headers, convMap, platform, knownProjects);
+  const knownHeaderMap = reconcileKnownHeaderMap(prevKnown, effectiveSnap, visibleMap, platform);
+  const { combinedMap, resolvedHeaders } = mergeHeaderIdentityMaps(knownHeaderMap, visibleMap, effectiveSnap.headers);
+  return { knownHeaderMap, knownProjects, visibleMap, combinedMap, resolvedHeaders };
+}
+
+export function buildRendererPayload(headerMap, mappingRevision, fullSnap) {
+  const projByKey = new Map((fullSnap?.projects || []).map((p) => [p.workspaceKey, p]));
+  const headersByHid = {};
+  for (const [hid, meta] of (headerMap || new Map()).entries()) {
+    const proj = projByKey.get(meta.workspaceKey);
+    if (proj) headersByHid[hid] = proj;
+  }
+  return {
+    mappingRevision,
+    settings: fullSnap?.settings || {},
+    headersByHid,
+    tasksByConversationId: fullSnap?.tasksByConversationId || {}
+  };
+}
+
 const ALLOWED_CDP_ACTIONS = new Set([
   'set_project_override',
   'clear_project_override',
@@ -36,10 +178,13 @@ const MUTATION_ONLY_KEYS = ['type', 'nonce', 'action', 'set_project_override', '
  * - Auto-disposes after 35s without Sidecar heartbeat (leaving DOM and subscriptions clean on abrupt CDP loss)
  * - ZERO mutation bindings, ZERO nonces, ZERO writes to plugin persistence
  */
-export const PAGE_WORLD_OBSERVER_EXPRESSION = `(() => {
+export function buildPageWorldObserverExpression(platform = process.platform) {
+  return `(() => {
   try { globalThis.__ptmodSpPageDispose?.(); } catch {}
   const TELEMETRY_FN = ${JSON.stringify(TELEMETRY_BINDING_NAME)};
   const TTL_MS = ${HEARTBEAT_TTL_MS};
+  const PLATFORM = ${JSON.stringify(platform)};
+  const SIDEBAR_SEL = '[role="navigation"][aria-label="Sidebar"], [role="navigation"][data-agy-original-aria-label="Sidebar"]';
   let disposed = false;
   let lastBeat = Date.now();
   let lastEmitSig = '';
@@ -49,14 +194,184 @@ export const PAGE_WORLD_OBSERVER_EXPRESSION = `(() => {
   let unsubAgent = null;
   let boundAgentProvider = null;
   let sidebarObserver = null;
+  let cachedProjectUriById = {};
   let seq = 0;
+
+  function hash64Hex(str) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b1;
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      h1 ^= c;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= c;
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+  }
+
+  function canonicalizeWorkspaceKeyForHid(input) {
+    if (typeof input !== 'string') return '';
+    const trimmed = input.trim();
+    if (!trimmed || trimmed.includes('\\0')) return '';
+    let candidate = trimmed;
+    if (/^file:\\/\\//i.test(trimmed)) {
+      if (typeof URL === 'function') {
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') return '';
+          candidate = decodeURIComponent(parsed.pathname || '');
+        } catch {
+          return '';
+        }
+      } else {
+        const rest = trimmed.slice(7).replace(/\\\\/g, '/').split(/[?#]/)[0];
+        const slashIdx = rest.indexOf('/');
+        if (slashIdx === -1) return '';
+        const host = rest.slice(0, slashIdx);
+        if (host && host.toLowerCase() !== 'localhost') return '';
+        try { candidate = decodeURIComponent(rest.slice(slashIdx)); } catch { return ''; }
+      }
+      if (PLATFORM === 'win32' && /^\\/[a-zA-Z]:/.test(candidate)) {
+        candidate = candidate.slice(1);
+      }
+    } else if (/^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(trimmed)) {
+      return '';
+    }
+    if (!candidate || candidate.includes('\\0')) return '';
+    candidate = candidate.trim();
+    if (!candidate || candidate.includes('\\0')) return '';
+    if (/^[/\\\\]{2}/.test(candidate)) return '';
+
+    if (PLATFORM === 'win32') {
+      const slashes = candidate.replace(/\\\\/g, '/');
+      const m = slashes.match(/^([a-zA-Z]):(\\/.*)?$/);
+      if (!m || !m[2]) return '';
+      const drive = m[1].toLowerCase();
+      const parts = m[2].split('/');
+      const stack = [];
+      for (const seg of parts) {
+        if (!seg || seg === '.') continue;
+        if (seg === '..') {
+          if (stack.length > 0) stack.pop();
+        } else {
+          stack.push(seg);
+        }
+      }
+      return stack.length === 0 ? (drive + ':/') : (drive + ':/' + stack.join('/').toLowerCase());
+    }
+
+    if (!candidate.startsWith('/')) return '';
+    const parts = candidate.split('/');
+    const stack = [];
+    for (const seg of parts) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (stack.length > 0) stack.pop();
+      } else {
+        stack.push(seg);
+      }
+    }
+    let normalized = ('/' + stack.join('/')).replace(/\\\\/g, '/');
+    if (normalized.length > 1) normalized = normalized.replace(/\\/+$/, '') || '/';
+    return normalized;
+  }
+
+  function selectEffectiveHeaderUri(folderUri, projectId, uriByIdMap) {
+    if (folderUri && canonicalizeWorkspaceKeyForHid(folderUri)) {
+      return folderUri;
+    }
+    const cached = projectId && uriByIdMap ? (uriByIdMap[projectId] || '') : '';
+    if (cached && canonicalizeWorkspaceKeyForHid(cached)) {
+      return cached;
+    }
+    return '';
+  }
+
+  function computeStableHeaderHid(folderUri, projectId) {
+    const canonicalKey = canonicalizeWorkspaceKeyForHid(String(folderUri || ''));
+    if (canonicalKey) {
+      return 'ptsp_u_' + hash64Hex(canonicalKey);
+    }
+    const pid = String(projectId || '').trim();
+    if (pid) {
+      return 'ptsp_p_' + hash64Hex(pid);
+    }
+    return '';
+  }
+
+  function findSidebarNav() {
+    return document.querySelector(SIDEBAR_SEL);
+  }
+
+  function nodeTouchesSidebarOrHeader(n) {
+    if (!n || typeof n !== 'object') return false;
+    if (n.matches?.(SIDEBAR_SEL) || n.querySelector?.(SIDEBAR_SEL)) return true;
+    if (n.matches?.('[data-testid="project-header"], [data-ptmod-sp-hid]') || n.querySelector?.('[data-testid="project-header"], [data-ptmod-sp-hid]')) return true;
+    return false;
+  }
+
+  function assignHeaderHid(hEl, effectiveUri, projectId) {
+    let hid = computeStableHeaderHid(effectiveUri, projectId);
+    if (!hid) {
+      const existing = hEl.getAttribute('data-ptmod-sp-hid') || '';
+      hid = existing.startsWith('ptsp_e_')
+        ? existing
+        : ('ptsp_e_' + (++seq) + '_' + Math.random().toString(36).slice(2, 8));
+    }
+    const changed = hEl.getAttribute('data-ptmod-sp-hid') !== hid;
+    if (changed) hEl.setAttribute('data-ptmod-sp-hid', hid);
+    return { hid, changed };
+  }
+
+  function clearStaleHeaderHids() {
+    let cleared = false;
+    for (const el of document.querySelectorAll('[data-ptmod-sp-hid]')) {
+      if (!el.matches?.('[data-testid="project-header"]')) {
+        el.removeAttribute('data-ptmod-sp-hid');
+        cleared = true;
+      }
+    }
+    return cleared;
+  }
+
+  function tagVisibleHeaders(uriByIdMap) {
+    let anyChanged = clearStaleHeaderHids();
+    const sidebar = findSidebarNav() || document;
+    const headerEls = [...sidebar.querySelectorAll('[data-testid="project-header"]')];
+    for (const hEl of headerEls) {
+      const { folderUri, projectId } = extractHeaderFolderUri(hEl);
+      const effectiveUri = selectEffectiveHeaderUri(folderUri, projectId, uriByIdMap);
+      if (assignHeaderHid(hEl, effectiveUri, projectId).changed) anyChanged = true;
+    }
+    return anyChanged;
+  }
+
+  function resolveCommittedFiber(fiber) {
+    if (!fiber || typeof fiber !== 'object') return null;
+    if (!fiber.alternate || typeof fiber.alternate !== 'object') return fiber;
+    const findRoot = (start) => {
+      let cur = start;
+      for (let i = 0; cur && i < 200; i++, cur = cur.return) {
+        if (cur.tag === 3 && cur.stateNode && typeof cur.stateNode === 'object' && cur.stateNode.current) {
+          return cur;
+        }
+      }
+      return null;
+    };
+    const rootA = findRoot(fiber);
+    if (rootA) return rootA.stateNode.current === rootA ? fiber : fiber.alternate;
+    const rootB = findRoot(fiber.alternate);
+    if (rootB) return rootB.stateNode.current === rootB ? fiber.alternate : fiber;
+    return fiber;
+  }
 
   function fiberOf(el) {
     if (!el || typeof el !== 'object') return null;
     const keys = Object.keys(el);
     for (let i = 0; i < keys.length; i++) {
       if (keys[i].startsWith('__reactFiber$') || keys[i].startsWith('__reactInternalInstance$')) {
-        return el[keys[i]];
+        return resolveCommittedFiber(el[keys[i]]);
       }
     }
     return null;
@@ -241,7 +556,17 @@ export const PAGE_WORLD_OBSERVER_EXPRESSION = `(() => {
     const pms = findProjectService();
     const liveAgent = readLiveAgentOverlay();
     const storeState = s ? (() => { try { return s.getState(); } catch { return null; } })() : null;
-    const rawProjects = pms?.projectsStateProvider?.getState ? (() => { try { return pms.projectsStateProvider.getState(); } catch { return []; } })() : [];
+    let rawProjects = [];
+    let projectsReadOk = false;
+    if (typeof pms?.projectsStateProvider?.getState === 'function') {
+      try {
+        const res = pms.projectsStateProvider.getState();
+        if (Array.isArray(res)) {
+          rawProjects = res;
+          projectsReadOk = true;
+        }
+      } catch {}
+    }
 
     const projects = [];
     const projectUriById = {};
@@ -258,6 +583,11 @@ export const PAGE_WORLD_OBSERVER_EXPRESSION = `(() => {
       }
     }
 
+    if (projectsReadOk) {
+      cachedProjectUriById = projectUriById;
+    }
+    const activeProjectUriById = projectsReadOk ? projectUriById : cachedProjectUriById;
+
     const conversations = [];
     const excludedConversationIds = [];
     const seenConvIds = new Set();
@@ -271,7 +601,7 @@ export const PAGE_WORLD_OBSERVER_EXPRESSION = `(() => {
         seenConvIds.add(cid);
         const meta = summary.trajectoryMetadata || {};
         const pid = String(meta.projectId || summary.projectId || '').trim();
-        const wsUri = extractWorkspaceUriFromSummary(summary) || (pid ? (projectUriById[pid] || '') : '');
+        const wsUri = extractWorkspaceUriFromSummary(summary) || (pid ? (activeProjectUriById[pid] || '') : '');
         const tsObj = summary.lastModifiedTime || meta.createdAt || summary.createdTime;
         const modMs = tsObj
           ? (Number(tsObj.seconds || 0) * 1000) + Math.floor(Number(tsObj.nanos || 0) / 1e6)
@@ -328,17 +658,14 @@ export const PAGE_WORLD_OBSERVER_EXPRESSION = `(() => {
       });
     }
 
-    const sidebar = document.querySelector('[role="navigation"][aria-label="Sidebar"], [role="navigation"][data-agy-original-aria-label="Sidebar"]') || document;
+    clearStaleHeaderHids();
+    const sidebar = findSidebarNav() || document;
     const headerEls = [...sidebar.querySelectorAll('[data-testid="project-header"]')];
     const headers = [];
     for (const hEl of headerEls) {
-      let hid = hEl.getAttribute('data-ptmod-sp-hid');
-      if (!hid) {
-        hid = 'ptsp_' + (++seq) + '_' + Math.random().toString(36).slice(2, 8);
-        hEl.setAttribute('data-ptmod-sp-hid', hid);
-      }
       const { folderUri, projectId } = extractHeaderFolderUri(hEl);
-      const effectiveUri = folderUri || (projectId ? (projectUriById[projectId] || '') : '');
+      const effectiveUri = selectEffectiveHeaderUri(folderUri, projectId, activeProjectUriById);
+      const { hid } = assignHeaderHid(hEl, effectiveUri, projectId);
       const container = (hEl.closest && hEl.closest('[data-testid="project-header-container"]')) || hEl.parentElement;
       const groupParent = container && container.parentElement;
       const childConversationIds = [];
@@ -362,6 +689,7 @@ export const PAGE_WORLD_OBSERVER_EXPRESSION = `(() => {
       capabilities: {
         hasStore: Boolean(s),
         hasProjectService: Boolean(pms),
+        projectsReadOk,
         hasAgentState: Boolean(liveAgent),
         storeSubscribed: Boolean(unsubStore),
         projectsSubscribed: Boolean(unsubProjects),
@@ -408,34 +736,68 @@ export const PAGE_WORLD_OBSERVER_EXPRESSION = `(() => {
     } catch {}
   }
 
-  function scheduleEmit() {
-    if (disposed || emitTimer) return;
+  function scheduleEmit(delayMs = 250) {
+    if (disposed) return;
+    if (emitTimer) {
+      if (delayMs < 100) {
+        clearTimeout(emitTimer);
+        emitTimer = null;
+      } else {
+        return;
+      }
+    }
     emitTimer = setTimeout(() => {
       emitTimer = null;
       emit(false);
-    }, 250);
+    }, delayMs);
   }
 
   function ensureBindings() {
     if (!unsubStore) {
       const s = findStore();
       if (s && typeof s.subscribe === 'function') {
-        try { unsubStore = s.subscribe(scheduleEmit); } catch {}
+        try { unsubStore = s.subscribe(() => scheduleEmit(250)); } catch {}
       }
     }
     if (!unsubProjects) {
       const pms = findProjectService();
       if (pms?.projectsStateProvider && typeof pms.projectsStateProvider.subscribe === 'function') {
-        try { unsubProjects = pms.projectsStateProvider.subscribe(scheduleEmit); } catch {}
+        try { unsubProjects = pms.projectsStateProvider.subscribe(() => scheduleEmit(250)); } catch {}
       }
     }
     if (!sidebarObserver && typeof MutationObserver === 'function' && document.body) {
       sidebarObserver = new MutationObserver((records) => {
         if (disposed) return;
-        const relevant = records.some((r) => !r.target?.closest?.('[data-agy-ext-root="agy-powertools-mods-sidebar-progress"]'));
-        if (relevant) scheduleEmit();
+        const nav = findSidebarNav();
+        const relevant = Array.from(records || []).some((r) => {
+          if (!r || !r.target) return false;
+          if (r.target.closest?.('[data-agy-ext-root="agy-powertools-mods-sidebar-progress"]')) return false;
+          const added = Array.from(r.addedNodes || []);
+          const removed = Array.from(r.removedNodes || []);
+          const nonOwned = [...added, ...removed].filter((n) => !n.getAttribute?.('data-agy-ext-root') && !n.closest?.('[data-agy-ext-root="agy-powertools-mods-sidebar-progress"]'));
+          if (added.length > 0 || removed.length > 0) {
+            if (nonOwned.length === 0) return false;
+          }
+          if (!nav) {
+            if (r.type === 'childList') return nonOwned.some(nodeTouchesSidebarOrHeader);
+            return nodeTouchesSidebarOrHeader(r.target);
+          }
+          if (r.target === nav || nav.contains?.(r.target)) return true;
+          return nonOwned.some((n) => n === nav || n.contains?.(nav));
+        });
+        if (!relevant) return;
+        const hidChanged = tagVisibleHeaders(cachedProjectUriById);
+        scheduleEmit(hidChanged ? 32 : 250);
       });
-      try { sidebarObserver.observe(document.body, { childList: true, subtree: true }); } catch {}
+      try {
+        sidebarObserver.observe(document.body, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ['data-testid', 'role', 'aria-expanded', 'data-state', 'aria-label', 'data-agy-original-aria-label', 'title', 'style', 'data-index']
+        });
+      } catch {}
     }
   }
 
@@ -472,6 +834,9 @@ export const PAGE_WORLD_OBSERVER_EXPRESSION = `(() => {
   ensureBindings();
   emit(true);
 })()`;
+}
+
+export const PAGE_WORLD_OBSERVER_EXPRESSION = buildPageWorldObserverExpression(process.platform);
 
 export const PAGE_WORLD_CLEANUP_EXPRESSION = `(() => {
   try { globalThis.__ptmodSpPageDispose?.(); } catch {}
@@ -479,12 +844,28 @@ export const PAGE_WORLD_CLEANUP_EXPRESSION = `(() => {
   for (const n of nodes) n.removeAttribute('data-ptmod-sp-hid');
 })()`;
 
-export function resolveHeaderIdentities(probeHeaders, conversationToWorkspace = {}, platform = process.platform) {
+export function resolveHeaderIdentities(probeHeaders, conversationToWorkspace = {}, platform = process.platform, knownProjects = []) {
+  const providerByProjectId = new Map();
+  for (const p of knownProjects || []) {
+    const pid = typeof p?.projectId === 'string' ? p.projectId.trim() : '';
+    if (!pid || typeof p?.folderUri !== 'string' || !p.folderUri.trim()) continue;
+    const decoded = decodeFileUri(p.folderUri, platform);
+    const workspaceKey = normalizeWorkspaceKey(decoded, platform);
+    if (!workspaceKey) continue;
+    providerByProjectId.set(pid, {
+      projectId: pid,
+      workspaceKey,
+      workspacePath: decoded,
+      displayName: p.name || displayNameFromWorkspacePath(decoded, platform),
+      tier: 1
+    });
+  }
+
   const resolved = new Map();
   for (const item of probeHeaders || []) {
     if (!item || !item.hid) continue;
 
-    // Tier 1: Canonical folderUri from React Fiber / projectManagementService
+    // Tier 1a: Canonical folderUri from React Fiber / projectManagementService
     if (typeof item.folderUri === 'string' && item.folderUri.trim()) {
       const decoded = decodeFileUri(item.folderUri, platform);
       const workspaceKey = normalizeWorkspaceKey(decoded, platform);
@@ -499,6 +880,19 @@ export function resolveHeaderIdentities(probeHeaders, conversationToWorkspace = 
         });
         continue;
       }
+    }
+
+    // Tier 1b: Retained/current canonical provider inventory by projectId (binds to actual emitted hid before Tier-2 fallback)
+    const pid = typeof item.projectId === 'string' ? item.projectId.trim() : '';
+    if (pid && providerByProjectId.has(pid)) {
+      const prov = providerByProjectId.get(pid);
+      resolved.set(item.hid, {
+        hid: item.hid,
+        ...prov,
+        tier: 1,
+        fromProviderFallback: true
+      });
+      continue;
     }
 
     // Tier 2: Strictly consistent mapped child conversations (zero display-name fallback)
@@ -614,6 +1008,7 @@ function validateAndProjectTelemetry(msg) {
   const capabilities = {
     hasStore: Boolean(rawCaps.hasStore),
     hasProjectService: Boolean(rawCaps.hasProjectService),
+    projectsReadOk: Boolean(rawCaps.projectsReadOk),
     hasAgentState: Boolean(rawCaps.hasAgentState),
     storeSubscribed: Boolean(rawCaps.storeSubscribed),
     projectsSubscribed: Boolean(rawCaps.projectsSubscribed),
@@ -923,18 +1318,7 @@ export function createCdpController({
 
   async function pushToTarget(entry, fullSnap) {
     if (!entry || !fullSnap || attached.get(entry.targetId) !== entry) return;
-    const projByKey = new Map((fullSnap.projects || []).map((p) => [p.workspaceKey, p]));
-    const headersByHid = {};
-    for (const [hid, meta] of entry.headerMap.entries()) {
-      const proj = projByKey.get(meta.workspaceKey);
-      if (proj) headersByHid[hid] = proj;
-    }
-    const payload = {
-      mappingRevision: entry.mappingRevision,
-      settings: fullSnap.settings || {},
-      headersByHid,
-      tasksByConversationId: fullSnap.tasksByConversationId || {}
-    };
+    const payload = buildRendererPayload(entry.headerMap, entry.mappingRevision, fullSnap);
     try {
       await entry.client.send('Runtime.evaluate', {
         contextId: entry.isolatedContextId,
@@ -982,6 +1366,8 @@ export function createCdpController({
       isolatedContextId,
       bridgeNonce,
       headerMap: new Map(),
+      knownHeaderMap: new Map(),
+      knownProjects: [],
       headerMapSig: '',
       mappingRevision: 0,
       capabilities: null
@@ -991,21 +1377,27 @@ export function createCdpController({
       expectedTargetId: target.id,
       onTelemetry: (snap) => {
         entry.capabilities = snap.capabilities || null;
-        const convMap = { ...(getConversationMap?.() || {}) };
-        for (const c of snap.conversations || []) {
-          if (c?.id && c?.workspaceUri) {
-            const k = normalizeWorkspaceKey(decodeFileUri(c.workspaceUri));
-            if (k) convMap[c.id] = k;
-          }
-        }
-        const nextMap = resolveHeaderIdentities(snap.headers, convMap);
-        const nextSig = JSON.stringify([...nextMap.entries()].map(([h, m]) => [h, m.workspaceKey]).sort());
+        // Pre-seed deterministic hids for all known projects (including offscreen projects below the fold),
+        // retain the last successful provider project inventory across failed reads, clear provider-derived
+        // aliases and inventory on an authoritative empty project-provider read, and preserve Tier-1
+        // canonical identities over conflicting Tier-2 child-conversation fallbacks.
+        const { knownHeaderMap, knownProjects, combinedMap, resolvedHeaders } = reconcileTelemetryHeaderState(
+          entry.knownHeaderMap,
+          snap,
+          getConversationMap?.() || {},
+          process.platform,
+          entry.knownProjects
+        );
+        entry.knownHeaderMap = knownHeaderMap;
+        entry.knownProjects = knownProjects;
+
+        const nextSig = JSON.stringify([...combinedMap.entries()].map(([h, m]) => [h, m.workspaceKey]).sort());
         if (nextSig !== entry.headerMapSig) {
           entry.headerMapSig = nextSig;
           entry.mappingRevision += 1;
         }
-        entry.headerMap = nextMap;
-        onTelemetry?.(target.id, { ...snap, resolvedHeaders: [...entry.headerMap.values()] });
+        entry.headerMap = combinedMap;
+        onTelemetry?.(target.id, { ...snap, projects: knownProjects, resolvedHeaders });
         if (typeof snapshotProvider === 'function') {
           void pushToTarget(entry, snapshotProvider());
         }

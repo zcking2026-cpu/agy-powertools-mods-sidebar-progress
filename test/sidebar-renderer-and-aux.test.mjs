@@ -12,11 +12,18 @@ import {
   HEARTBEAT_TTL_MS,
   PAGE_WORLD_OBSERVER_EXPRESSION,
   TELEMETRY_BINDING_NAME,
+  buildPageWorldObserverExpression,
+  buildRendererPayload,
+  computeStableHeaderHid,
   createBindingActionRouter,
   createTelemetryRouter,
   discoverHubTargets,
   isValidLoopbackDebuggerUrl,
+  mergeHeaderIdentityMaps,
   readRendererStamp,
+  reconcileKnownHeaderMap,
+  reconcileKnownProjects,
+  reconcileTelemetryHeaderState,
   resolveHeaderIdentities
 } from '../src/cdp-client.mjs';
 import { createSidebarRenderer } from '../src/sidebar-renderer.js';
@@ -62,7 +69,15 @@ class MockElement {
   set innerHTML(_v) {
     throw new Error('innerHTML is forbidden by security policy');
   }
-  setAttribute(k, v) { this.attrs.set(String(k), String(v)); }
+  setAttribute(k, v) {
+    const key = String(k);
+    const val = String(v);
+    const prev = this.attrs.has(key) ? this.attrs.get(key) : null;
+    this.attrs.set(key, val);
+    if (prev !== val) {
+      this.doc?._notifyMutation?.({ type: 'attributes', target: this, attributeName: key, addedNodes: [], removedNodes: [] });
+    }
+  }
   getAttribute(k) { return this.attrs.has(String(k)) ? this.attrs.get(String(k)) : null; }
   hasAttribute(k) { return this.attrs.has(String(k)); }
   removeAttribute(k) { this.attrs.delete(String(k)); }
@@ -94,6 +109,9 @@ class MockElement {
   }
   get firstChild() {
     return this.children[0] || null;
+  }
+  get firstElementChild() {
+    return this.children.find((c) => c.tagName !== '#TEXT') || null;
   }
   removeChild(child) {
     const idx = this.children.indexOf(child);
@@ -160,11 +178,34 @@ class MockElement {
     }
     return this.tagName.toLowerCase() === sel.toLowerCase();
   }
+  _matchesBranch(branch) {
+    const trimmed = branch.trim();
+    if (!trimmed) return false;
+    if (trimmed.includes(' ')) {
+      const parts = trimmed.split(/\s+/);
+      if (!this._matchesSingle(parts[parts.length - 1])) return false;
+      let cur = this.parentNode;
+      for (let i = parts.length - 2; i >= 0; i--) {
+        let matched = false;
+        while (cur) {
+          if (cur._matchesSingle?.(parts[i])) {
+            matched = true;
+            cur = cur.parentNode;
+            break;
+          }
+          cur = cur.parentNode;
+        }
+        if (!matched) return false;
+      }
+      return true;
+    }
+    return this._matchesSingle(trimmed);
+  }
   matches(sel) {
     if (sel.includes(',')) {
-      return sel.split(',').some((p) => this._matchesSingle(p));
+      return sel.split(',').some((p) => this._matchesBranch(p));
     }
-    return this._matchesSingle(sel);
+    return this._matchesBranch(sel);
   }
   querySelectorAll(sel) {
     const out = [];
@@ -902,26 +943,157 @@ test('sidebar-renderer ignores chat-pane mutations outside Sidebar nav and prese
   const observers = new Set();
   doc._notifyMutation = (record) => {
     for (const obs of observers) {
-      if (obs.active) obs.cb([record]);
+      obs._enqueue(record);
     }
   };
-  class MockMutationObserver {
-    constructor(cb) { this.cb = cb; this.active = false; }
-    observe() { this.active = true; observers.add(this); }
-    disconnect() { this.active = false; observers.delete(this); }
+  class QueuedMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.active = false;
+      this.target = null;
+      this.opts = {};
+      this.queue = [];
+      this.scheduled = false;
+    }
+    observe(target, opts = {}) {
+      this.target = target;
+      this.opts = opts;
+      this.active = true;
+      observers.add(this);
+    }
+    disconnect() {
+      this.active = false;
+      this.queue = [];
+      observers.delete(this);
+    }
+    _matches(rec) {
+      if (!this.active || !this.target || !rec?.target) return false;
+      const inTarget = rec.target === this.target || (this.opts.subtree && this.target.contains?.(rec.target));
+      if (!inTarget) return false;
+      if (rec.type === 'childList') return Boolean(this.opts.childList);
+      if (rec.type === 'characterData') return Boolean(this.opts.characterData);
+      if (rec.type === 'attributes') {
+        if (!this.opts.attributes) return false;
+        if (Array.isArray(this.opts.attributeFilter) && !this.opts.attributeFilter.includes(rec.attributeName)) return false;
+        return true;
+      }
+      return false;
+    }
+    _enqueue(rec) {
+      if (!this._matches(rec)) return;
+      this.queue.push(rec);
+      if (!this.scheduled) {
+        this.scheduled = true;
+        queueMicrotask(() => {
+          this.scheduled = false;
+          if (!this.active || this.queue.length === 0) return;
+          const batch = this.queue.splice(0, this.queue.length);
+          this.cb(batch);
+        });
+      }
+    }
   }
+  const flushMicrotasks = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  };
 
   const renderer = createSidebarRenderer(doc, {
     sendAction: () => {},
-    globalObj: { MutationObserver: MockMutationObserver },
+    globalObj: { MutationObserver: QueuedMutationObserver },
     heartbeatTtlMs: 60_000
   });
 
+  // Wire REAL Page-World observer on the SAME document to verify cross-world Frame-0 handoff (F-001..F-005)
+  const emittedTelemetry = [];
+  const pmsProjects = [
+    { project: { id: 'proj-a-id', name: 'proj-a', folderUri: 'file:///d:/p/a' } },
+    { project: { id: 'proj-b-id', name: 'proj-b', folderUri: 'file://localhost/D:/p/b/' } }
+  ];
+  const pmsProvider = { getState: () => pmsProjects, subscribe: () => () => {} };
+  const rootFiberHost = doc.createElement('div');
+  rootFiberHost.__reactFiber$root = {
+    tag: 10,
+    memoizedProps: { value: { core: { projectManagementService: { projectsStateProvider: pmsProvider } } } },
+    return: null
+  };
+  doc.body.insertBefore(rootFiberHost, doc.body.firstChild);
+
+  const pageRouter = createTelemetryRouter({
+    expectedTargetId: 'hub-frame0',
+    onTelemetry: (snap) => emittedTelemetry.push(snap)
+  });
+  const pageSandbox = {
+    document: doc,
+    MutationObserver: QueuedMutationObserver,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Set,
+    URL,
+    decodeURIComponent,
+    [TELEMETRY_BINDING_NAME]: (raw) => assert.equal(pageRouter.handleBindingCall({ targetId: 'hub-frame0', payload: raw }), true)
+  };
+  pageSandbox.globalThis = pageSandbox;
+
   try {
+    vm.runInNewContext(PAGE_WORLD_OBSERVER_EXPRESSION, pageSandbox);
+    assert.equal(emittedTelemetry.length, 1);
+    assert.equal(emittedTelemetry[0].capabilities.projectsReadOk, true);
+
+    // Build pre-seeded header map strictly through reconcileKnownHeaderMap (F-003 & F-005)
+    const knownMap = reconcileKnownHeaderMap(new Map(), emittedTelemetry[0], new Map(), 'win32');
+    const hidA = computeStableHeaderHid({ folderUri: 'file:///d:/p/a' });
+    const hidB = computeStableHeaderHid({ folderUri: 'file:///d:/p/b' });
+    assert.equal(hidB, computeStableHeaderHid({ folderUri: 'file://localhost/D:/p/b/' }));
+    assert.equal(knownMap.get(hidA)?.workspaceKey, 'd:/p/a');
+    assert.equal(knownMap.get(hidB)?.workspaceKey, 'd:/p/b');
+
+    // F-005: Authoritative empty project read clears stale aliases, while transient provider failure retains them
+    const clearedOnAuthEmpty = reconcileKnownHeaderMap(knownMap, { projects: [], capabilities: { projectsReadOk: true } }, new Map(), 'win32');
+    assert.equal(clearedOnAuthEmpty.size, 0);
+    const retainedOnTransientFailure = reconcileKnownHeaderMap(knownMap, { projects: [], capabilities: { projectsReadOk: false } }, new Map(), 'win32');
+    assert.equal(retainedOnTransientFailure.get(hidB)?.workspaceKey, 'd:/p/b');
+
+    const headersByHidFromPreseed = {};
+    const projModels = {
+      'd:/p/a': {
+        workspaceKey: 'd:/p/a',
+        workspacePath: 'D:\\p\\a',
+        displayName: 'proj-a',
+        headlineStatus: 'interrupted',
+        compactProgress: { visible: true, tone: 'warning', text: '1/2', dotTone: 'warning' },
+        compactGit: { visible: true, tone: 'success', iconKind: 'check', text: '' },
+        tasks: []
+      },
+      'd:/p/b': {
+        workspaceKey: 'd:/p/b',
+        workspacePath: 'D:\\p\\b',
+        displayName: 'proj-b',
+        headlineStatus: 'completed',
+        compactProgress: { visible: true, tone: 'success', text: '✓', dotTone: 'success' },
+        compactGit: { visible: true, tone: 'primary', iconKind: 'branch', text: '↑1' },
+        tasks: []
+      }
+    };
+    for (const [hid, meta] of knownMap.entries()) {
+      if (projModels[meta.workspaceKey]) headersByHidFromPreseed[hid] = projModels[meta.workspaceKey];
+    }
+
     renderer.applySnapshot({
       mappingRevision: 1,
       settings: { showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: true },
-      headersByHid: {},
+      headersByHid: headersByHidFromPreseed,
       tasksByConversationId: {
         'c-anim': {
           conversationId: 'c-anim',
@@ -933,6 +1105,16 @@ test('sidebar-renderer ignores chat-pane mutations outside Sidebar nav and prese
           totalSteps: 4,
           remainingSteps: 3,
           compactStep: { visible: true, tone: 'primary', text: '1/4' }
+        },
+        'c-expanded': {
+          conversationId: 'c-expanded',
+          workspaceKey: 'd:/p/a',
+          title: 'Expanded Child',
+          effectiveStatus: 'crashed',
+          completedSteps: 3,
+          totalSteps: 7,
+          remainingSteps: 4,
+          compactStep: { visible: true, tone: 'error', text: '3/7' }
         }
       }
     });
@@ -942,7 +1124,7 @@ test('sidebar-renderer ignores chat-pane mutations outside Sidebar nav and prese
     assert.ok(initialSvg.getAttribute('class').includes('ptmod-sp-spin'));
     assert.equal(row.querySelector('.ptmod-sp-step').textContent, '1/4');
 
-    // F-003: Track sidebar reconciliation scans and chat-node traversal during chat-only appends & removals
+    // Chat-only appends, removals, and aria-expanded outside Sidebar nav trigger ZERO sidebar scans or chat traversals
     let sidebarScanCount = 0;
     const origQsa = doc.querySelectorAll.bind(doc);
     doc.querySelectorAll = (sel) => {
@@ -961,15 +1143,19 @@ test('sidebar-renderer ignores chat-pane mutations outside Sidebar nav and prese
       chatMain.appendChild(chunk);
       if (i % 2 === 1) chunk.remove();
     }
-    await new Promise((r) => setTimeout(r, 120));
+    const thinkingBtn = doc.createElement('button');
+    thinkingBtn.setAttribute('aria-expanded', 'false');
+    chatMain.appendChild(thinkingBtn);
+    thinkingBtn.setAttribute('aria-expanded', 'true');
+    await flushMicrotasks();
     assert.equal(sidebarScanCount, 0, 'chat-pane mutations outside Sidebar nav must schedule zero sidebar repaints');
     assert.equal(removedChatTraversed, false, 'removed chat nodes outside Sidebar nav must not be traversed for sidebar cleanup');
 
-    // F-001: Live step update 1/4 -> 2/4 updates trailing counter while preserving the exact mounted spinning SVG identity
+    // Live step update 1/4 -> 2/4 updates trailing counter while preserving the exact mounted spinning SVG identity
     renderer.applySnapshot({
       mappingRevision: 2,
       settings: { showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: true },
-      headersByHid: {},
+      headersByHid: headersByHidFromPreseed,
       tasksByConversationId: {
         'c-anim': {
           conversationId: 'c-anim',
@@ -981,6 +1167,16 @@ test('sidebar-renderer ignores chat-pane mutations outside Sidebar nav and prese
           totalSteps: 4,
           remainingSteps: 2,
           compactStep: { visible: true, tone: 'primary', text: '2/4' }
+        },
+        'c-expanded': {
+          conversationId: 'c-expanded',
+          workspaceKey: 'd:/p/a',
+          title: 'Expanded Child',
+          effectiveStatus: 'crashed',
+          completedSteps: 3,
+          totalSteps: 7,
+          remainingSteps: 4,
+          compactStep: { visible: true, tone: 'error', text: '3/7' }
         }
       }
     });
@@ -995,14 +1191,1124 @@ test('sidebar-renderer ignores chat-pane mutations outside Sidebar nav and prese
     const hoverActions = doc.createElement('div');
     hoverActions.setAttribute('class', 'agy-row-actions');
     row.appendChild(hoverActions);
-
-    await new Promise((r) => setTimeout(r, 120));
-
-    // Exact same animated SVG node instance must remain untouched (no stutter/restart)
+    await flushMicrotasks();
     assert.strictEqual(row.querySelector('.ptmod-sp-task-icon'), initialIcon);
     assert.strictEqual(row.querySelector('.ptmod-sp-task-icon').querySelector('svg'), initialSvg);
+
+    // F-002 (cross-world): Replace the ENTIRE Sidebar nav with a freshly assembled nav containing an offscreen project header (no manual hid!)
+    // Page World must tag it and Isolated World must paint it in microtasks BEFORE any timer tick!
+    nav.remove();
+    const freshNav = doc.createElement('nav');
+    freshNav.setAttribute('role', 'navigation');
+    freshNav.setAttribute('aria-label', 'Sidebar');
+    const assembledHeader = doc.createElement('button');
+    assembledHeader.setAttribute('data-testid', 'project-header');
+    assembledHeader.setAttribute('data-state', 'closed');
+    // Fiber reports file:///d:/p/b while provider pre-seeded file://localhost/D:/p/b/ (F-003)
+    assembledHeader.__reactFiber$hdr = {
+      memoizedProps: { folderUri: 'file:///d:/p/b', projectId: 'proj-b-id' },
+      return: null
+    };
+    freshNav.appendChild(assembledHeader);
+    doc.body.appendChild(freshNav);
+    await flushMicrotasks();
+
+    assert.equal(assembledHeader.getAttribute('data-ptmod-sp-hid'), hidB);
+    assert.equal(assembledHeader.getAttribute('data-ptmod-sp-project-row'), 'true');
+    assert.equal(assembledHeader.querySelector('.ptmod-sp-folder-slot').querySelector('svg').getAttribute('data-ptmod-sp-folder-state'), 'closed');
+    assert.match(assembledHeader.textContent, /↑1/);
+
+    // Expand via data-state="open" ONLY, then collapse back via data-state="closed" ONLY (F-004)
+    assembledHeader.setAttribute('data-state', 'open');
+    await flushMicrotasks();
+    assert.equal(assembledHeader.querySelector('.ptmod-sp-folder-slot').querySelector('svg').getAttribute('data-ptmod-sp-folder-state'), 'open');
+    assembledHeader.setAttribute('data-state', 'closed');
+    await flushMicrotasks();
+    assert.equal(assembledHeader.querySelector('.ptmod-sp-folder-slot').querySelector('svg').getAttribute('data-ptmod-sp-folder-state'), 'closed');
+
+    // F-001 (cross-world): Attribute-only header recycling (update Fiber props to project A + host aria-expanded, WITHOUT touching childList/text or data-ptmod-sp-hid!)
+    assembledHeader.__reactFiber$hdr = {
+      memoizedProps: { folderUri: 'file:///d:/p/a', projectId: 'proj-a-id' },
+      return: null
+    };
+    assembledHeader.setAttribute('aria-expanded', 'true');
+    await flushMicrotasks();
+    assert.equal(assembledHeader.getAttribute('data-ptmod-sp-hid'), hidA);
+    assert.match(assembledHeader.textContent, /1\/2/);
+    assert.equal(assembledHeader.querySelector('.ptmod-sp-folder-slot').querySelector('svg').getAttribute('data-ptmod-sp-folder-state'), 'open');
+
+    // Newly expanded child row & href-only row recycling render in microtasks BEFORE any timer tick
+    const expandedRow = doc.createElement('div');
+    expandedRow.setAttribute('class', 'agy-sidebar-row');
+    const expandedLink = doc.createElement('a');
+    expandedLink.setAttribute('href', '/c/c-expanded');
+    expandedRow.appendChild(expandedLink);
+    freshNav.appendChild(expandedRow);
+    await flushMicrotasks();
+    assert.equal(expandedRow.getAttribute('data-ptmod-sp-task-status'), 'crashed');
+    assert.equal(expandedRow.querySelector('.ptmod-sp-step').textContent, '3/7');
+
+    expandedLink.setAttribute('href', '/c/c-anim');
+    await flushMicrotasks();
+    assert.equal(expandedRow.getAttribute('data-ptmod-sp-task-status'), 'running');
+    assert.equal(expandedRow.querySelector('.ptmod-sp-step').textContent, '2/4');
+  } finally {
+    pageSandbox.__ptmodSpPageDispose?.();
+    renderer.dispose();
+  }
+});
+
+test('transient project-provider failure preserves canonical tier-1 header identity over conflicting tier-2 child-conversation fallback across telemetry, renderer, and actions (F-006)', () => {
+  const hidB = computeStableHeaderHid({ folderUri: 'file:///d:/p/b' });
+  const pidHidB = computeStableHeaderHid({ projectId: 'proj-b-id' });
+  assert.ok(pidHidB.startsWith('ptsp_p_'));
+
+  // 1. Healthy provider snapshot seeds canonical Tier-1 aliases for projects A and B
+  const healthySnap = {
+    capabilities: { projectsReadOk: true },
+    projects: [
+      { projectId: 'proj-a-id', name: 'proj-a', folderUri: 'file:///d:/p/a' },
+      { projectId: 'proj-b-id', name: 'proj-b', folderUri: 'file://localhost/D:/p/b/' }
+    ],
+    headers: [],
+    conversations: []
+  };
+  const state1 = reconcileTelemetryHeaderState(new Map(), healthySnap, {}, 'win32');
+  assert.equal(state1.knownHeaderMap.get(pidHidB)?.workspaceKey, 'd:/p/b');
+  assert.equal(state1.knownHeaderMap.get(pidHidB)?.tier, 1);
+  assert.equal(state1.knownHeaderMap.get(hidB)?.workspaceKey, 'd:/p/b');
+
+  // 2. Transient provider failure: B's visible header supplies only projectId (pidHidB) and
+  // shares a virtualized container with a conversation belonging to A (conflicting Tier-2 fallback)
+  const transientFailureSnap = {
+    capabilities: { projectsReadOk: false },
+    projects: [],
+    headers: [
+      { hid: pidHidB, projectId: 'proj-b-id', folderUri: '', childConversationIds: ['conv-a'] },
+      { hid: 'ptsp_ephemeral_only', projectId: '', folderUri: '', childConversationIds: ['conv-a'] }
+    ],
+    conversations: []
+  };
+  const state2 = reconcileTelemetryHeaderState(
+    state1.knownHeaderMap,
+    transientFailureSnap,
+    { 'conv-a': 'd:/p/a' },
+    'win32'
+  );
+
+  // Confirm the conflicting Tier-2 fallback actually resolved pidHidB -> d:/p/a before precedence merge
+  assert.equal(state2.visibleMap.get(pidHidB)?.tier, 2);
+  assert.equal(state2.visibleMap.get(pidHidB)?.workspaceKey, 'd:/p/a');
+
+  // Canonical Tier-1 must win in combinedMap AND visible resolvedHeaders, while unmapped ephemeral keeps Tier-2
+  assert.equal(state2.combinedMap.get(pidHidB)?.tier, 1);
+  assert.equal(state2.combinedMap.get(pidHidB)?.workspaceKey, 'd:/p/b');
+  assert.equal(state2.combinedMap.get('ptsp_ephemeral_only')?.tier, 2);
+  assert.equal(state2.combinedMap.get('ptsp_ephemeral_only')?.workspaceKey, 'd:/p/a');
+
+  const resolvedByHid = new Map(state2.resolvedHeaders.map((h) => [h.hid, h]));
+  assert.equal(resolvedByHid.get(pidHidB)?.workspaceKey, 'd:/p/b');
+  assert.equal(resolvedByHid.get(pidHidB)?.tier, 1);
+  assert.equal(resolvedByHid.get('ptsp_ephemeral_only')?.workspaceKey, 'd:/p/a');
+  assert.equal(resolvedByHid.get('ptsp_ephemeral_only')?.tier, 2);
+
+  // Renderer payload fed by combinedMap must display Project B's model on pidHidB, NOT Project A's
+  const doc = new MockDocument();
+  const nav = doc.createElement('nav');
+  nav.setAttribute('aria-label', 'Sidebar');
+  const headerB = doc.createElement('button');
+  headerB.setAttribute('data-testid', 'project-header');
+  headerB.setAttribute('data-ptmod-sp-hid', pidHidB);
+  nav.appendChild(headerB);
+  doc.body.appendChild(nav);
+
+  const projByKey = new Map([
+    ['d:/p/a', {
+      workspaceKey: 'd:/p/a',
+      workspacePath: 'D:\\p\\a',
+      displayName: 'proj-a',
+      headlineStatus: 'interrupted',
+      compactProgress: { visible: true, tone: 'warning', text: '1/2', dotTone: 'warning' },
+      compactGit: { visible: true, tone: 'success', iconKind: 'check', text: '' },
+      tasks: []
+    }],
+    ['d:/p/b', {
+      workspaceKey: 'd:/p/b',
+      workspacePath: 'D:\\p\\b',
+      displayName: 'proj-b',
+      headlineStatus: 'completed',
+      compactProgress: { visible: true, tone: 'success', text: '✓', dotTone: 'success' },
+      compactGit: { visible: true, tone: 'primary', iconKind: 'branch', text: '↑1' },
+      tasks: []
+    }]
+  ]);
+  const headersByHid = {};
+  for (const [hid, meta] of state2.combinedMap.entries()) {
+    const proj = projByKey.get(meta.workspaceKey);
+    if (proj) headersByHid[hid] = proj;
+  }
+
+  const renderer = createSidebarRenderer(doc, {
+    sendAction: () => {},
+    globalObj: {},
+    heartbeatTtlMs: 60_000
+  });
+  try {
+    renderer.applySnapshot({
+      mappingRevision: 3,
+      settings: { showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: true },
+      headersByHid,
+      tasksByConversationId: {}
+    });
+    assert.match(headerB.textContent, /↑1/);
+    assert.doesNotMatch(headerB.textContent, /1\/2/);
   } finally {
     renderer.dispose();
+  }
+
+  // Action resolution fed by combinedMap must reject override aimed at A and accept override aimed at B
+  const accepted = [];
+  const actionRouter = createBindingActionRouter({
+    expectedTargetId: 'hub-1',
+    expectedContextId: 7,
+    expectedNonce: 'nonce-f006',
+    getMappingRevision: () => 3,
+    resolveHid: (hid) => state2.combinedMap.get(hid) || null,
+    resolveConversation: () => null,
+    onValidAction: (act) => accepted.push(act)
+  });
+
+  const rejectedForA = actionRouter.handleBindingCall({
+    targetId: 'hub-1',
+    executionContextId: 7,
+    payload: JSON.stringify({
+      type: 'set_project_override',
+      hid: pidHidB,
+      mappingRevision: 3,
+      expectedWorkspaceKey: 'd:/p/a',
+      status: 'completed',
+      nonce: 'nonce-f006'
+    })
+  });
+  assert.equal(rejectedForA, false);
+  assert.equal(accepted.length, 0);
+
+  const acceptedForB = actionRouter.handleBindingCall({
+    targetId: 'hub-1',
+    executionContextId: 7,
+    payload: JSON.stringify({
+      type: 'set_project_override',
+      hid: pidHidB,
+      mappingRevision: 3,
+      expectedWorkspaceKey: 'd:/p/b',
+      status: 'completed',
+      nonce: 'nonce-f006'
+    })
+  });
+  assert.equal(acceptedForB, true);
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0].workspacePath, 'D:/p/b/');
+
+  // 3. Page-World cache preserves canonical project URIs across transient provider throws,
+  // and clears them on an authoritative empty read (projectsReadOk: true, projects: [])
+  const pwDoc = new MockDocument();
+  const pwNav = pwDoc.createElement('nav');
+  pwNav.setAttribute('aria-label', 'Sidebar');
+  const pwHeader = pwDoc.createElement('button');
+  pwHeader.setAttribute('data-testid', 'project-header');
+  pwHeader.__reactFiber$h = { memoizedProps: { projectId: 'proj-b-id' }, return: null };
+  pwNav.appendChild(pwHeader);
+  pwDoc.body.appendChild(pwNav);
+
+  let mode = 'healthy';
+  let triggerProjectsChange = null;
+  const pwPmsProvider = {
+    getState() {
+      if (mode === 'throw') throw new Error('transient provider outage');
+      if (mode === 'empty') return [];
+      return [{ project: { id: 'proj-b-id', name: 'proj-b', folderUri: 'file://localhost/D:/p/b/' } }];
+    },
+    subscribe(fn) {
+      triggerProjectsChange = fn;
+      return () => {};
+    }
+  };
+  const pwRoot = pwDoc.createElement('div');
+  pwRoot.__reactFiber$r = {
+    tag: 10,
+    memoizedProps: { value: { core: { projectManagementService: { projectsStateProvider: pwPmsProvider } } } },
+    return: null
+  };
+  pwDoc.body.insertBefore(pwRoot, pwDoc.body.firstChild);
+
+  const pwSnaps = [];
+  const pwRouter = createTelemetryRouter({
+    expectedTargetId: 'hub-pw',
+    onTelemetry: (s) => pwSnaps.push(s)
+  });
+  const pendingTimers = [];
+  const pwSandbox = {
+    document: pwDoc,
+    setTimeout: (fn) => { pendingTimers.push(fn); return pendingTimers.length; },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    Date, Math, JSON, Object, Array, Number, String, Boolean, Set, decodeURIComponent,
+    [TELEMETRY_BINDING_NAME]: (raw) => pwRouter.handleBindingCall({ targetId: 'hub-pw', payload: raw })
+  };
+  pwSandbox.globalThis = pwSandbox;
+  try {
+    vm.runInNewContext(PAGE_WORLD_OBSERVER_EXPRESSION, pwSandbox);
+    assert.equal(pwSnaps.at(-1).capabilities.projectsReadOk, true);
+    assert.equal(pwSnaps.at(-1).headers[0].hid, hidB);
+    assert.equal(pwSnaps.at(-1).headers[0].folderUri, 'file://localhost/D:/p/b/');
+
+    mode = 'throw';
+    triggerProjectsChange();
+    while (pendingTimers.length) pendingTimers.shift()();
+    assert.equal(pwSnaps.at(-1).capabilities.projectsReadOk, false);
+    assert.equal(pwSnaps.at(-1).headers[0].hid, hidB);
+    assert.equal(pwSnaps.at(-1).headers[0].folderUri, 'file://localhost/D:/p/b/');
+
+    mode = 'empty';
+    triggerProjectsChange();
+    while (pendingTimers.length) pendingTimers.shift()();
+    assert.equal(pwSnaps.at(-1).capabilities.projectsReadOk, true);
+    assert.equal(pwSnaps.at(-1).headers[0].hid, pidHidB);
+    assert.equal(pwSnaps.at(-1).headers[0].folderUri, '');
+  } finally {
+    pwSandbox.__ptmodSpPageDispose?.();
+  }
+
+  // Direct merge helper keeps canonical Tier-1 even if called standalone without rawHeaders
+  const standalone = mergeHeaderIdentityMaps(state1.knownHeaderMap, state2.visibleMap);
+  assert.equal(standalone.combinedMap.get(pidHidB)?.workspaceKey, 'd:/p/b');
+  assert.equal(standalone.resolvedHeaders.find((h) => h.hid === pidHidB)?.workspaceKey, 'd:/p/b');
+});
+
+test('failed provider read retains offscreen provider-only project model for Frame-0 scroll-in and clears on authoritative empty read (F-007)', async () => {
+  const uriA = process.platform === 'win32' ? 'file:///d:/p/f007-a' : 'file:///tmp/f007-a';
+  const uriB = process.platform === 'win32' ? 'file://localhost/D:/p/f007-b/' : 'file://localhost/tmp/f007-b/';
+  const uriBAlt = process.platform === 'win32' ? 'file:///d:/p/f007-b' : 'file:///tmp/f007-b';
+  const hidB = computeStableHeaderHid({ folderUri: uriBAlt });
+
+  const doc = new MockDocument();
+  const nav = doc.createElement('nav');
+  nav.setAttribute('role', 'navigation');
+  nav.setAttribute('aria-label', 'Sidebar');
+  const headerAGroup = doc.createElement('div');
+  const headerAContainer = doc.createElement('div');
+  headerAContainer.setAttribute('data-testid', 'project-header-container');
+  const headerA = doc.createElement('button');
+  headerA.setAttribute('data-testid', 'project-header');
+  headerA.__reactFiber$a = { memoizedProps: { folderUri: uriA, projectId: 'proj-f007-a' }, return: null };
+  headerAContainer.appendChild(headerA);
+  headerAGroup.appendChild(headerAContainer);
+  nav.appendChild(headerAGroup);
+  doc.body.appendChild(nav);
+
+  const observers = new Set();
+  doc._notifyMutation = (record) => {
+    for (const obs of observers) obs._enqueue(record);
+  };
+  class LocalQueuedMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.active = false;
+      this.target = null;
+      this.opts = {};
+      this.queue = [];
+      this.scheduled = false;
+    }
+    observe(target, opts = {}) {
+      this.target = target;
+      this.opts = opts;
+      this.active = true;
+      observers.add(this);
+    }
+    disconnect() {
+      this.active = false;
+      this.queue = [];
+      observers.delete(this);
+    }
+    _matches(rec) {
+      if (!this.active || !this.target || !rec?.target) return false;
+      const inTarget = rec.target === this.target || (this.opts.subtree && this.target.contains?.(rec.target));
+      if (!inTarget) return false;
+      if (rec.type === 'childList') return Boolean(this.opts.childList);
+      if (rec.type === 'characterData') return Boolean(this.opts.characterData);
+      if (rec.type === 'attributes') {
+        if (!this.opts.attributes) return false;
+        if (Array.isArray(this.opts.attributeFilter) && !this.opts.attributeFilter.includes(rec.attributeName)) return false;
+        return true;
+      }
+      return false;
+    }
+    _enqueue(rec) {
+      if (!this._matches(rec)) return;
+      this.queue.push(rec);
+      if (!this.scheduled) {
+        this.scheduled = true;
+        queueMicrotask(() => {
+          this.scheduled = false;
+          if (!this.active || this.queue.length === 0) return;
+          const batch = this.queue.splice(0, this.queue.length);
+          this.cb(batch);
+        });
+      }
+    }
+  }
+  const flushMicrotasks = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+
+  let providerMode = 'healthy';
+  let triggerProjectsChange = null;
+  const pmsProvider = {
+    getState() {
+      if (providerMode === 'throw') throw new Error('transient provider outage');
+      if (providerMode === 'empty') return [];
+      return [
+        { project: { id: 'proj-f007-a', name: 'proj-a-visible', folderUri: uriA } },
+        { project: { id: 'proj-f007-b', name: 'proj-b-offscreen', folderUri: uriB } }
+      ];
+    },
+    subscribe(fn) {
+      triggerProjectsChange = fn;
+      return () => {};
+    }
+  };
+  const rootFiber = doc.createElement('div');
+  rootFiber.__reactFiber$root = {
+    tag: 10,
+    memoizedProps: { value: { core: { projectManagementService: { projectsStateProvider: pmsProvider } } } },
+    return: null
+  };
+  doc.body.insertBefore(rootFiber, doc.body.firstChild);
+
+  const renderer = createSidebarRenderer(doc, {
+    sendAction: () => {},
+    globalObj: { MutationObserver: LocalQueuedMutationObserver },
+    heartbeatTtlMs: 60_000
+  });
+
+  // Production-equivalent controller + Sidecar snapshot rebuild helper (zero disk inventory, zero conversations, zero overrides)
+  const emptyDisk = { workspaces: [], conversationToWorkspace: {}, scannedConversations: [] };
+  const baseOverrides = {
+    settings: { showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: true },
+    registeredWorkspaces: {},
+    projectOverrides: {},
+    taskOverrides: {},
+    ignoredWorkspaces: {},
+    archivedTasks: {}
+  };
+  let knownHeaderMap = new Map();
+  let knownProjects = [];
+  let lastVisibleMap = new Map();
+  let mappingRevision = 0;
+  let lastFullSnap = null;
+  let lastPayload = null;
+  const rawEmits = [];
+
+  const claimWsKey = process.platform === 'win32' ? 'd:/p/visible-claim' : '/tmp/visible-claim';
+  const router = createTelemetryRouter({
+    expectedTargetId: 'hub-f007',
+    onTelemetry: (snap) => {
+      rawEmits.push(snap);
+      const next = reconcileTelemetryHeaderState(
+        knownHeaderMap,
+        snap,
+        { 'conv-visible-claim': claimWsKey },
+        process.platform,
+        knownProjects
+      );
+      knownHeaderMap = next.knownHeaderMap;
+      knownProjects = next.knownProjects;
+      lastVisibleMap = next.visibleMap;
+      mappingRevision += 1;
+
+      const publishedTele = { ...snap, projects: knownProjects, resolvedHeaders: next.resolvedHeaders };
+      const merged = mergeTelemetryAndDiskState({
+        telemetryList: [publishedTele],
+        hostScanned: emptyDisk
+      });
+      lastFullSnap = buildSharedSnapshot({
+        overrides: baseOverrides,
+        discoveredWorkspaces: merged.discoveredWorkspaces,
+        nativeConversationsByWorkspace: merged.nativeConversationsByWorkspace,
+        stepInfoByConversationId: new Map(),
+        gitByWorkspaceKey: new Map(),
+        cdpStatus: { connected: true, targets: 1, reason: 'connected' }
+      });
+      lastPayload = buildRendererPayload(next.combinedMap, mappingRevision, lastFullSnap);
+      renderer.applySnapshot(lastPayload);
+    }
+  });
+
+  let timerSeq = 0;
+  const pendingTimers = new Map();
+  const flushTimers = () => {
+    while (pendingTimers.size > 0) {
+      const [id, fn] = pendingTimers.entries().next().value;
+      pendingTimers.delete(id);
+      fn();
+    }
+  };
+  const sandbox = {
+    document: doc,
+    MutationObserver: LocalQueuedMutationObserver,
+    setTimeout: (fn) => {
+      const id = ++timerSeq;
+      pendingTimers.set(id, fn);
+      return id;
+    },
+    clearTimeout: (id) => { pendingTimers.delete(id); },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    Date, Math, JSON, Object, Array, Number, String, Boolean, Set, URL, decodeURIComponent,
+    [TELEMETRY_BINDING_NAME]: (raw) => assert.equal(router.handleBindingCall({ targetId: 'hub-f007', payload: raw }), true)
+  };
+  sandbox.globalThis = sandbox;
+
+  try {
+    // 1. Healthy initial snapshot discovers both proj-a (visible) and proj-b (idle offscreen provider-only)
+    vm.runInNewContext(PAGE_WORLD_OBSERVER_EXPRESSION, sandbox);
+    assert.equal(rawEmits.length, 1);
+    assert.equal(rawEmits[0].capabilities.projectsReadOk, true);
+    assert.equal(knownProjects.length, 2);
+    assert.equal(lastPayload.headersByHid[hidB]?.displayName, 'proj-b-offscreen');
+
+    // 2. Transient provider failure while proj-b is STILL offscreen (plus a visible Tier-2 header claim that must NOT enter knownProjects)
+    const claimGroup = doc.createElement('div');
+    const claimHeaderContainer = doc.createElement('div');
+    claimHeaderContainer.setAttribute('data-testid', 'project-header-container');
+    const claimHeader = doc.createElement('button');
+    claimHeader.setAttribute('data-testid', 'project-header');
+    claimHeaderContainer.appendChild(claimHeader);
+    const claimRow = doc.createElement('div');
+    claimRow.setAttribute('class', 'agy-sidebar-row');
+    const claimLink = doc.createElement('a');
+    claimLink.setAttribute('href', '/c/conv-visible-claim');
+    claimRow.appendChild(claimLink);
+    claimGroup.appendChild(claimHeaderContainer);
+    claimGroup.appendChild(claimRow);
+    nav.appendChild(claimGroup);
+    await flushMicrotasks();
+
+    providerMode = 'throw';
+    triggerProjectsChange();
+    flushTimers();
+    assert.equal(rawEmits.at(-1).capabilities.projectsReadOk, false);
+    assert.equal(rawEmits.at(-1).projects.length, 0);
+
+    // F-005: Verify Page World genuinely emitted the Tier-2 child conversation claim and reconciliation resolved it at Tier 2
+    const claimHid = claimHeader.getAttribute('data-ptmod-sp-hid');
+    const emittedClaimHdr = rawEmits.at(-1).headers.find((h) => h.hid === claimHid);
+    assert.ok(emittedClaimHdr, 'Page World must emit the Tier-2 claim header');
+    assert.deepEqual(emittedClaimHdr.childConversationIds, ['conv-visible-claim']);
+    assert.equal(lastVisibleMap.get(claimHid)?.tier, 2);
+    assert.equal(lastVisibleMap.get(claimHid)?.workspaceKey, claimWsKey);
+
+    // Retained provider inventory keeps proj-a and proj-b ONLY (independent of visible Tier-2 header claim),
+    // and keeps proj-b's model in fullSnap and renderer payload!
+    assert.deepEqual(knownProjects.map((p) => p.projectId).sort(), ['proj-f007-a', 'proj-f007-b']);
+    assert.equal(lastFullSnap.projects.some((p) => p.displayName === 'proj-b-offscreen'), true);
+    assert.equal(lastPayload.headersByHid[hidB]?.displayName, 'proj-b-offscreen');
+
+    // 3. Scroll idle offscreen proj-b into view BEFORE any new telemetry emits (timers NOT flushed!)
+    const emitsBeforeScroll = rawEmits.length;
+    const scrolledHeaderB = doc.createElement('button');
+    scrolledHeaderB.setAttribute('data-testid', 'project-header');
+    scrolledHeaderB.setAttribute('aria-expanded', 'false');
+    scrolledHeaderB.__reactFiber$b = { memoizedProps: { projectId: 'proj-f007-b' }, return: null };
+    nav.appendChild(scrolledHeaderB);
+    await flushMicrotasks();
+
+    assert.equal(rawEmits.length, emitsBeforeScroll, 'scroll-in assertion must hold before any later telemetry round trip');
+    assert.equal(scrolledHeaderB.getAttribute('data-ptmod-sp-hid'), hidB);
+    assert.equal(scrolledHeaderB.getAttribute('data-ptmod-sp-project-row'), 'true');
+    assert.equal(
+      scrolledHeaderB.querySelector('.ptmod-sp-folder-slot')?.querySelector('svg')?.getAttribute('data-ptmod-sp-folder-state'),
+      'closed'
+    );
+
+    // 4. Authoritative empty provider read replaces & clears knownProjects and evicts offscreen provider-only proj-b
+    scrolledHeaderB.remove();
+    claimGroup.remove();
+    headerA.remove();
+    await flushMicrotasks();
+
+    providerMode = 'empty';
+    triggerProjectsChange();
+    flushTimers();
+    assert.equal(rawEmits.at(-1).capabilities.projectsReadOk, true);
+    assert.equal(knownProjects.length, 0);
+    assert.equal(lastFullSnap.projects.some((p) => p.displayName === 'proj-b-offscreen'), false);
+    assert.equal(lastPayload.headersByHid[hidB], undefined);
+
+    // Direct helper check: reconcileKnownProjects retains on projectsReadOk=false and clears on projectsReadOk=true empty
+    const retained = reconcileKnownProjects([{ projectId: 'p1', folderUri: uriA }], { capabilities: { projectsReadOk: false }, projects: [] });
+    assert.equal(retained.length, 1);
+    const cleared = reconcileKnownProjects(retained, { capabilities: { projectsReadOk: true }, projects: [] });
+    assert.equal(cleared.length, 0);
+  } finally {
+    sandbox.__ptmodSpPageDispose?.();
+    renderer.dispose();
+  }
+});
+
+test('attribute-only data-testid promotion, cross-world POSIX/Windows canonical URIs, unusable Fiber URI fallback, anchor-recycled popovers, committed alternate Fiber, and absent-nav chat isolation (Audit 2 F-001..F-007)', async () => {
+  const makeObserverHarness = (doc) => {
+    const observers = new Set();
+    doc._notifyMutation = (record) => {
+      for (const obs of observers) obs._enqueue(record);
+    };
+    class HarnessMutationObserver {
+      constructor(cb) {
+        this.cb = cb;
+        this.active = false;
+        this.target = null;
+        this.opts = {};
+        this.queue = [];
+        this.scheduled = false;
+      }
+      observe(target, opts = {}) {
+        this.target = target;
+        this.opts = opts;
+        this.active = true;
+        observers.add(this);
+      }
+      disconnect() {
+        this.active = false;
+        this.queue = [];
+        observers.delete(this);
+      }
+      _matches(rec) {
+        if (!this.active || !this.target || !rec?.target) return false;
+        const inTarget = rec.target === this.target || (this.opts.subtree && this.target.contains?.(rec.target));
+        if (!inTarget) return false;
+        if (rec.type === 'childList') return Boolean(this.opts.childList);
+        if (rec.type === 'characterData') return Boolean(this.opts.characterData);
+        if (rec.type === 'attributes') {
+          if (!this.opts.attributes) return false;
+          if (Array.isArray(this.opts.attributeFilter) && !this.opts.attributeFilter.includes(rec.attributeName)) return false;
+          return true;
+        }
+        return false;
+      }
+      _enqueue(rec) {
+        if (!this._matches(rec)) return;
+        this.queue.push(rec);
+        if (!this.scheduled) {
+          this.scheduled = true;
+          queueMicrotask(() => {
+            this.scheduled = false;
+            if (!this.active || this.queue.length === 0) return;
+            const batch = this.queue.splice(0, this.queue.length);
+            this.cb(batch);
+          });
+        }
+      }
+    }
+    const flushMicrotasks = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    return { HarnessMutationObserver, flushMicrotasks };
+  };
+
+  // --- A. Cross-world POSIX canonical URI equivalence & case preservation (F-002) ---
+  {
+    const doc = new MockDocument();
+    const { HarnessMutationObserver, flushMicrotasks } = makeObserverHarness(doc);
+    const nav = doc.createElement('nav');
+    nav.setAttribute('role', 'navigation');
+    nav.setAttribute('aria-label', 'Sidebar');
+    doc.body.appendChild(nav);
+
+    const posixPms = {
+      getState: () => [
+        { project: { id: 'p-posix-demo', name: 'demo', folderUri: 'file:///tmp/projects/demo' } },
+        { project: { id: 'p-posix-upper', name: 'Demo', folderUri: 'file:///tmp/projects/Demo' } },
+        { project: { id: 'p-posix-trail', name: 'demo-trail', folderUri: 'file:///tmp/demo%20' } }
+      ],
+      subscribe: () => () => {}
+    };
+    const rootHost = doc.createElement('div');
+    rootHost.__reactFiber$r = {
+      tag: 10,
+      memoizedProps: { value: { core: { projectManagementService: { projectsStateProvider: posixPms } } } },
+      return: null
+    };
+    doc.body.insertBefore(rootHost, doc.body.firstChild);
+
+    const emitted = [];
+    const router = createTelemetryRouter({ expectedTargetId: 'hub-posix', onTelemetry: (s) => emitted.push(s) });
+    let timerCount = 0;
+    const sandbox = {
+      document: doc,
+      MutationObserver: HarnessMutationObserver,
+      setTimeout: () => ++timerCount,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {},
+      Date, Math, JSON, Object, Array, Number, String, Boolean, Set, URL, decodeURIComponent,
+      [TELEMETRY_BINDING_NAME]: (raw) => assert.equal(router.handleBindingCall({ targetId: 'hub-posix', payload: raw }), true)
+    };
+    sandbox.globalThis = sandbox;
+
+    const renderer = createSidebarRenderer(doc, {
+      sendAction: () => {},
+      globalObj: { MutationObserver: HarnessMutationObserver },
+      heartbeatTtlMs: 60_000
+    });
+    try {
+      vm.runInNewContext(buildPageWorldObserverExpression('linux'), sandbox);
+      const state = reconcileTelemetryHeaderState(new Map(), emitted[0], {}, 'linux', []);
+      const hidDemo = computeStableHeaderHid({ folderUri: 'file:///tmp/projects/demo' }, 'linux');
+      const hidUpper = computeStableHeaderHid({ folderUri: 'file:///tmp/projects/Demo' }, 'linux');
+      const hidTrail = computeStableHeaderHid({ folderUri: 'file:///tmp/demo%20' }, 'linux');
+      assert.notEqual(hidDemo, hidUpper, 'POSIX URI HIDs must preserve case sensitivity');
+      assert.equal(hidDemo, computeStableHeaderHid({ folderUri: 'file:///tmp/projects/./demo/' }, 'linux'));
+      assert.equal(hidTrail, computeStableHeaderHid({ folderUri: 'file:///tmp/demo' }, 'linux'));
+
+      const fullSnap = {
+        settings: { showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: true },
+        projects: [
+          {
+            workspaceKey: '/tmp/projects/demo',
+            workspacePath: '/tmp/projects/demo',
+            displayName: 'demo',
+            headlineStatus: 'completed',
+            compactProgress: { visible: true, tone: 'success', text: '✓', dotTone: 'success' },
+            compactGit: { visible: true, tone: 'primary', iconKind: 'branch', text: '↑2' },
+            tasks: []
+          },
+          {
+            workspaceKey: '/tmp/demo',
+            workspacePath: '/tmp/demo ',
+            displayName: 'demo-trail',
+            headlineStatus: 'completed',
+            compactProgress: { visible: true, tone: 'success', text: '✓', dotTone: 'success' },
+            compactGit: { visible: true, tone: 'primary', iconKind: 'branch', text: '↑7' },
+            tasks: []
+          }
+        ],
+        tasksByConversationId: {}
+      };
+      renderer.applySnapshot(buildRendererPayload(state.combinedMap, 1, fullSnap));
+
+      // Mount header with equivalent dot-segment URI file:///tmp/projects/./demo BEFORE any timer runs
+      const hdr = doc.createElement('button');
+      hdr.setAttribute('data-testid', 'project-header');
+      hdr.__reactFiber$h = { memoizedProps: { folderUri: 'file:///tmp/projects/./demo', projectId: 'p-posix-demo' }, return: null };
+      nav.appendChild(hdr);
+      // Also mount header with encoded trailing whitespace file:///tmp/demo%20 BEFORE any timer runs (F-002)
+      const trailHdr = doc.createElement('button');
+      trailHdr.setAttribute('data-testid', 'project-header');
+      trailHdr.__reactFiber$t = { memoizedProps: { folderUri: 'file:///tmp/demo%20', projectId: 'p-posix-trail' }, return: null };
+      nav.appendChild(trailHdr);
+      await flushMicrotasks();
+
+      assert.equal(hdr.getAttribute('data-ptmod-sp-hid'), hidDemo);
+      assert.equal(hdr.getAttribute('data-ptmod-sp-project-row'), 'true');
+      assert.match(hdr.textContent, /↑2/);
+      assert.equal(trailHdr.getAttribute('data-ptmod-sp-hid'), hidTrail);
+      assert.equal(trailHdr.getAttribute('data-ptmod-sp-project-row'), 'true');
+      assert.match(trailHdr.textContent, /↑7/);
+    } finally {
+      sandbox.__ptmodSpPageDispose?.();
+      renderer.dispose();
+    }
+  }
+
+  // --- B. Windows cross-world tests: F-001 (data-testid promotion), F-002 (dot-segment Windows URI),
+  //        F-004 (anchor-recycled popover closes), F-006 (committed alternate Fiber), F-007 (absent-nav chat isolation) ---
+  {
+    const doc = new MockDocument();
+    const { HarnessMutationObserver, flushMicrotasks } = makeObserverHarness(doc);
+    const nav = doc.createElement('nav');
+    nav.setAttribute('role', 'navigation');
+    nav.setAttribute('aria-label', 'Sidebar');
+    const placeholder = doc.createElement('button');
+    placeholder.setAttribute('data-testid', 'placeholder-slot');
+    nav.appendChild(placeholder);
+    doc.body.appendChild(nav);
+
+    const chatMain = doc.createElement('main');
+    doc.body.appendChild(chatMain);
+
+    const winPms = {
+      getState: () => [
+        { project: { id: 'p-win-a', name: 'win-a', folderUri: 'file:///d:/p/a' } },
+        { project: { id: 'p-win-b', name: 'win-b', folderUri: 'file://localhost/D:/p/./sub/../b/' } }
+      ],
+      subscribe: () => () => {}
+    };
+    const rootHost = doc.createElement('div');
+    rootHost.__reactFiber$r = {
+      tag: 10,
+      memoizedProps: { value: { core: { projectManagementService: { projectsStateProvider: winPms } } } },
+      return: null
+    };
+    doc.body.insertBefore(rootHost, doc.body.firstChild);
+
+    const emitted = [];
+    const router = createTelemetryRouter({ expectedTargetId: 'hub-win', onTelemetry: (s) => emitted.push(s) });
+    let scheduledPageTimers = 0;
+    const sandbox = {
+      document: doc,
+      MutationObserver: HarnessMutationObserver,
+      setTimeout: () => ++scheduledPageTimers,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {},
+      Date, Math, JSON, Object, Array, Number, String, Boolean, Set, URL, decodeURIComponent,
+      [TELEMETRY_BINDING_NAME]: (raw) => assert.equal(router.handleBindingCall({ targetId: 'hub-win', payload: raw }), true)
+    };
+    sandbox.globalThis = sandbox;
+
+    const renderer = createSidebarRenderer(doc, {
+      sendAction: () => {},
+      globalObj: { MutationObserver: HarnessMutationObserver },
+      heartbeatTtlMs: 60_000
+    });
+    try {
+      vm.runInNewContext(buildPageWorldObserverExpression('win32'), sandbox);
+      const state = reconcileTelemetryHeaderState(new Map(), emitted[0], {}, 'win32', []);
+      const hidA = computeStableHeaderHid({ folderUri: 'file:///d:/p/a' }, 'win32');
+      const hidB = computeStableHeaderHid({ folderUri: 'file:///d:/p/b' }, 'win32');
+      assert.equal(hidB, computeStableHeaderHid({ folderUri: 'file://localhost/D:/p/./sub/../b/' }, 'win32'));
+
+      const fullSnap = {
+        settings: { showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: true },
+        projects: [
+          {
+            workspaceKey: 'd:/p/a',
+            workspacePath: 'D:/p/a',
+            displayName: 'win-a',
+            headlineStatus: 'interrupted',
+            compactProgress: { visible: true, tone: 'warning', text: '1/3', dotTone: 'warning' },
+            compactGit: { visible: true, tone: 'success', iconKind: 'check', text: '' },
+            tasks: []
+          },
+          {
+            workspaceKey: 'd:/p/b',
+            workspacePath: 'D:/p/b',
+            displayName: 'win-b',
+            headlineStatus: 'completed',
+            compactProgress: { visible: true, tone: 'success', text: '✓', dotTone: 'success' },
+            compactGit: { visible: true, tone: 'primary', iconKind: 'branch', text: '↑5' },
+            tasks: []
+          }
+        ],
+        tasksByConversationId: {}
+      };
+      renderer.applySnapshot(buildRendererPayload(state.combinedMap, 1, fullSnap));
+
+      // F-001 + F-002: Promote already-mounted placeholder via data-testid ONLY (no childList mutation, no timers run!)
+      // Fiber supplies dot-segment Windows URI equivalent to pre-seeded provider URI
+      const fiberRoot = { current: null };
+      const hostRootA = { tag: 3, stateNode: fiberRoot, return: null };
+      const compFiberA = { memoizedProps: { folderUri: 'file:///D:/p/./a', projectId: 'p-win-a' }, return: hostRootA };
+      const domFiberA = { memoizedProps: {}, return: compFiberA };
+      fiberRoot.current = hostRootA;
+      placeholder.__reactFiber$slot = domFiberA;
+      placeholder.setAttribute('data-testid', 'project-header');
+      await flushMicrotasks();
+
+      assert.equal(placeholder.getAttribute('data-ptmod-sp-hid'), hidA);
+      assert.equal(placeholder.getAttribute('data-ptmod-sp-project-row'), 'true');
+      assert.match(placeholder.textContent, /1\/3/);
+
+      // F-004: Open project A's popover via trusted click
+      const triggerA = placeholder.querySelector('.ptmod-sp-meta-item');
+      assert.ok(triggerA);
+      triggerA.dispatch('click', { isTrusted: true });
+      assert.ok(doc.body.querySelector('.ptmod-sp-float'), 'project A popover should be open');
+
+      // F-006 + F-004: Recycle placeholder using a React 18 committed .alternate branch WITHOUT replacing __reactFiber$slot!
+      // Both hidA and hidB remain in the snapshot; popover MUST close immediately during synchronous DOM reconciliation.
+      const hostRootB = { tag: 3, stateNode: fiberRoot, return: null };
+      const compFiberB = { memoizedProps: { folderUri: 'file:///d:/p/b', projectId: 'p-win-b' }, return: hostRootB };
+      const domFiberB = { memoizedProps: {}, return: compFiberB, alternate: domFiberA };
+      domFiberA.alternate = domFiberB;
+      fiberRoot.current = hostRootB; // Commit alternate tree while DOM node still holds domFiberA!
+      placeholder.setAttribute('aria-expanded', 'true');
+      await flushMicrotasks();
+
+      assert.equal(placeholder.getAttribute('data-ptmod-sp-hid'), hidB, 'Page World must read committed alternate Fiber branch');
+      assert.match(placeholder.textContent, /↑5/);
+      assert.equal(doc.body.querySelector('.ptmod-sp-float'), null, 'F-004: popover must close when its anchor recycles to another project');
+
+      // Flip committed branch back to hostRootA to verify bidirectional double-buffer resolution
+      fiberRoot.current = hostRootA;
+      placeholder.setAttribute('aria-expanded', 'false');
+      await flushMicrotasks();
+      assert.equal(placeholder.getAttribute('data-ptmod-sp-hid'), hidA);
+
+      // F-008: Demote connected header back to placeholder via data-testid ONLY (without replacing children, before any timer runs!)
+      // Stale badge, folder slot, hidden-native-icon marker, row tint, Page-World HID, and saved click action context MUST all clear.
+      const nativeFolderIcon = doc.createElement('svg');
+      nativeFolderIcon.setAttribute('data-ptmod-sp-native-icon', 'hidden');
+      placeholder.insertBefore(nativeFolderIcon, placeholder.firstChild);
+      const staleBadgeBeforeDemotion = placeholder.querySelector('.ptmod-sp-meta-item');
+      assert.ok(staleBadgeBeforeDemotion);
+      placeholder.setAttribute('data-testid', 'placeholder-slot');
+      await flushMicrotasks();
+
+      assert.equal(placeholder.getAttribute('data-ptmod-sp-hid'), null, 'F-008: Page World must clear stale HID on data-testid demotion');
+      assert.equal(placeholder.getAttribute('data-ptmod-sp-project-row'), null, 'F-008: tint must clear on demotion');
+      assert.equal(placeholder.querySelector('.ptmod-sp-wrap'), null, 'F-008: project badges must be removed on demotion');
+      assert.equal(placeholder.querySelector('.ptmod-sp-folder-slot'), null, 'F-008: custom folder slot must be removed on demotion');
+      assert.equal(nativeFolderIcon.getAttribute('data-ptmod-sp-native-icon'), null, 'F-008: native icon hide marker must clear');
+      staleBadgeBeforeDemotion.dispatch('click', { isTrusted: true });
+      assert.equal(doc.body.querySelector('.ptmod-sp-float'), null, 'F-008: stale detached badge click must not open previous project controls');
+
+      // F-007: Remove Sidebar nav while chatMain remains mounted; after removal cleanup, chat mutations must trigger ZERO scans/timers
+      nav.remove();
+      await flushMicrotasks();
+
+      let absentSidebarScans = 0;
+      const origQsa = doc.querySelectorAll.bind(doc);
+      doc.querySelectorAll = (sel) => {
+        if (sel === '.agy-sidebar-row' || sel === '[data-testid="project-header"]') absentSidebarScans++;
+        return origQsa(sel);
+      };
+      const timersBeforeChat = scheduledPageTimers;
+
+      const chatChunk = doc.createElement('p');
+      chatChunk.textContent = 'streaming chunk while sidebar absent';
+      chatMain.appendChild(chatChunk);
+      const chatBtn = doc.createElement('button');
+      chatBtn.setAttribute('aria-expanded', 'false');
+      chatMain.appendChild(chatBtn);
+      chatBtn.setAttribute('aria-expanded', 'true');
+      chatChunk.remove();
+      await flushMicrotasks();
+
+      assert.equal(absentSidebarScans, 0, 'F-007: chat mutations while Sidebar nav is absent must trigger zero renderer scans');
+      assert.equal(scheduledPageTimers, timersBeforeChat, 'F-007: chat mutations while Sidebar nav is absent must schedule zero Page-World emits');
+    } finally {
+      sandbox.__ptmodSpPageDispose?.();
+      renderer.dispose();
+    }
+  }
+
+  // --- C. F-003: Unusable nonempty Fiber URI + known projectId + conflicting child conversation ---
+  {
+    const hidB = computeStableHeaderHid({ folderUri: 'file:///d:/p/b' }, 'win32');
+    const pidHidB = computeStableHeaderHid({ projectId: 'proj-b-id' }, 'win32');
+
+    // 1. Page World prefers valid cached provider URI over unusable nonempty Fiber URI (file://remote-host & untitled://)
+    const pwDoc = new MockDocument();
+    const { HarnessMutationObserver, flushMicrotasks } = makeObserverHarness(pwDoc);
+    const pwNav = pwDoc.createElement('nav');
+    pwNav.setAttribute('role', 'navigation');
+    pwNav.setAttribute('aria-label', 'Sidebar');
+    const badUriHeader = pwDoc.createElement('button');
+    badUriHeader.setAttribute('data-testid', 'project-header');
+    badUriHeader.__reactFiber$bad = {
+      memoizedProps: { folderUri: 'file://remote-host/share/b', projectId: 'proj-b-id' },
+      return: null
+    };
+    pwNav.appendChild(badUriHeader);
+    pwDoc.body.appendChild(pwNav);
+
+    const pwPms = {
+      getState: () => [{ project: { id: 'proj-b-id', name: 'proj-b', folderUri: 'file://localhost/D:/p/b/' } }],
+      subscribe: () => () => {}
+    };
+    const pwRoot = pwDoc.createElement('div');
+    pwRoot.__reactFiber$r = {
+      tag: 10,
+      memoizedProps: { value: { core: { projectManagementService: { projectsStateProvider: pwPms } } } },
+      return: null
+    };
+    pwDoc.body.insertBefore(pwRoot, pwDoc.body.firstChild);
+
+    const pwSnaps = [];
+    const pwRouter = createTelemetryRouter({ expectedTargetId: 'hub-f003', onTelemetry: (s) => pwSnaps.push(s) });
+    const pwSandbox = {
+      document: pwDoc,
+      MutationObserver: HarnessMutationObserver,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {},
+      Date, Math, JSON, Object, Array, Number, String, Boolean, Set, URL, decodeURIComponent,
+      [TELEMETRY_BINDING_NAME]: (raw) => assert.equal(pwRouter.handleBindingCall({ targetId: 'hub-f003', payload: raw }), true)
+    };
+    pwSandbox.globalThis = pwSandbox;
+    try {
+      vm.runInNewContext(buildPageWorldObserverExpression('win32'), pwSandbox);
+      assert.equal(pwSnaps[0].headers[0].hid, hidB);
+      assert.equal(pwSnaps[0].headers[0].folderUri, 'file://localhost/D:/p/b/');
+
+      // Also verify synchronous tagging when a second header mounts with untitled:// scheme
+      const untitledHeader = pwDoc.createElement('button');
+      untitledHeader.setAttribute('data-testid', 'project-header');
+      untitledHeader.__reactFiber$u = {
+        memoizedProps: { folderUri: 'untitled://workspace/b', projectId: 'proj-b-id' },
+        return: null
+      };
+      pwNav.appendChild(untitledHeader);
+      await flushMicrotasks();
+      assert.equal(untitledHeader.getAttribute('data-ptmod-sp-hid'), hidB);
+    } finally {
+      pwSandbox.__ptmodSpPageDispose?.();
+    }
+
+    // 2. Controller-level F-003: even when a raw telemetry header arrives with an arbitrary/unusable HID +
+    //    unusable folderUri + known projectId + conflicting Tier-2 child conversation (mapped to A),
+    //    controller binds the retained Tier-1 provider identity (B) to the ACTUAL emitted HID across
+    //    resolvedHeaders, buildRendererPayload, createSidebarRenderer, and createBindingActionRouter!
+    const state1 = reconcileTelemetryHeaderState(
+      new Map(),
+      {
+        capabilities: { projectsReadOk: true },
+        projects: [
+          { projectId: 'proj-a-id', name: 'proj-a', folderUri: 'file:///d:/p/a' },
+          { projectId: 'proj-b-id', name: 'proj-b', folderUri: 'file://localhost/D:/p/b/' }
+        ],
+        headers: [],
+        conversations: []
+      },
+      {},
+      'win32',
+      []
+    );
+
+    const emittedBogusHid = 'ptsp_u_unusable00000001';
+    const state2 = reconcileTelemetryHeaderState(
+      state1.knownHeaderMap,
+      {
+        capabilities: { projectsReadOk: false },
+        projects: [],
+        headers: [{
+          hid: emittedBogusHid,
+          projectId: 'proj-b-id',
+          folderUri: 'file://remote-host/share/b',
+          childConversationIds: ['conv-a']
+        }],
+        conversations: []
+      },
+      { 'conv-a': 'd:/p/a' },
+      'win32',
+      state1.knownProjects
+    );
+
+    assert.equal(state2.combinedMap.get(emittedBogusHid)?.tier, 1);
+    assert.equal(state2.combinedMap.get(emittedBogusHid)?.workspaceKey, 'd:/p/b');
+    assert.equal(state2.resolvedHeaders.length, 1);
+    assert.equal(state2.resolvedHeaders[0].hid, emittedBogusHid);
+    assert.equal(state2.resolvedHeaders[0].workspaceKey, 'd:/p/b');
+
+    const fullSnap = {
+      settings: { showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: true },
+      projects: [
+        {
+          workspaceKey: 'd:/p/a',
+          workspacePath: 'D:/p/a',
+          displayName: 'proj-a',
+          headlineStatus: 'interrupted',
+          compactProgress: { visible: true, tone: 'warning', text: '1/2', dotTone: 'warning' },
+          compactGit: { visible: true, tone: 'success', iconKind: 'check', text: '' },
+          tasks: []
+        },
+        {
+          workspaceKey: 'd:/p/b',
+          workspacePath: 'D:/p/b/',
+          displayName: 'proj-b',
+          headlineStatus: 'completed',
+          compactProgress: { visible: true, tone: 'success', text: '✓', dotTone: 'success' },
+          compactGit: { visible: true, tone: 'primary', iconKind: 'branch', text: '↑9' },
+          tasks: []
+        }
+      ],
+      tasksByConversationId: {}
+    };
+    const payload = buildRendererPayload(state2.combinedMap, 4, fullSnap);
+    assert.equal(payload.headersByHid[emittedBogusHid]?.workspaceKey, 'd:/p/b');
+
+    const rDoc = new MockDocument();
+    const rNav = rDoc.createElement('nav');
+    rNav.setAttribute('aria-label', 'Sidebar');
+    const rHdr = rDoc.createElement('button');
+    rHdr.setAttribute('data-testid', 'project-header');
+    rHdr.setAttribute('data-ptmod-sp-hid', emittedBogusHid);
+    rNav.appendChild(rHdr);
+    rDoc.body.appendChild(rNav);
+    const r = createSidebarRenderer(rDoc, { sendAction: () => {}, globalObj: {}, heartbeatTtlMs: 60_000 });
+    try {
+      r.applySnapshot(payload);
+      assert.match(rHdr.textContent, /↑9/);
+      assert.doesNotMatch(rHdr.textContent, /1\/2/);
+    } finally {
+      r.dispose();
+    }
+
+    const validActions = [];
+    const actRouter = createBindingActionRouter({
+      expectedTargetId: 'hub-f003',
+      expectedContextId: 9,
+      expectedNonce: 'nonce-f003',
+      getMappingRevision: () => 4,
+      resolveHid: (h) => state2.combinedMap.get(h) || null,
+      resolveConversation: () => null,
+      onValidAction: (a) => validActions.push(a)
+    });
+    assert.equal(actRouter.handleBindingCall({
+      targetId: 'hub-f003',
+      executionContextId: 9,
+      payload: JSON.stringify({
+        type: 'set_project_override',
+        hid: emittedBogusHid,
+        mappingRevision: 4,
+        expectedWorkspaceKey: 'd:/p/a',
+        status: 'completed',
+        nonce: 'nonce-f003'
+      })
+    }), false);
+    assert.equal(actRouter.handleBindingCall({
+      targetId: 'hub-f003',
+      executionContextId: 9,
+      payload: JSON.stringify({
+        type: 'set_project_override',
+        hid: emittedBogusHid,
+        mappingRevision: 4,
+        expectedWorkspaceKey: 'd:/p/b',
+        status: 'completed',
+        nonce: 'nonce-f003'
+      })
+    }), true);
+    assert.equal(validActions.length, 1);
+    assert.equal(validActions[0].workspacePath, 'D:/p/b/');
+
+    // Authoritative empty read clears provider inventory AND does not leak emittedBogusHid or pidHidB
+    const state3 = reconcileTelemetryHeaderState(
+      state2.knownHeaderMap,
+      {
+        capabilities: { projectsReadOk: true },
+        projects: [],
+        headers: [{
+          hid: emittedBogusHid,
+          projectId: 'proj-b-id',
+          folderUri: 'file://remote-host/share/b',
+          childConversationIds: []
+        }],
+        conversations: []
+      },
+      {},
+      'win32',
+      state2.knownProjects
+    );
+    assert.equal(state3.knownProjects.length, 0);
+    assert.equal(state3.combinedMap.has(emittedBogusHid), false);
+    assert.equal(state3.combinedMap.has(pidHidB), false);
   }
 });
 
