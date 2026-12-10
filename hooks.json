@@ -1,0 +1,30 @@
+{
+  "sidebar-progress-hooks": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./src/hook-handler.mjs PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command|.*apply_edits.*|.*run_checks.*|.*sidebar_progress_update.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./src/hook-handler.mjs PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./src/hook-handler.mjs Stop",
+        "timeout": 8
+      }
+    ]
+  }
+}

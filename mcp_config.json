@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "sidebar-progress": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/mcp-server.mjs"
+      ],
+      "tools": {
+        "sidebar_progress_update": {
+          "eager": true
+        },
+        "sidebar_progress_get": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

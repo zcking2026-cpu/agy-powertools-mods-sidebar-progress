@@ -1,0 +1,11 @@
+{
+  "name": "agy-powertools-mods-sidebar-progress",
+  "displayName": "Sidebar Progress & GitHub Sync",
+  "version": "1.0.0",
+  "author": "local-community",
+  "description": "Display per-project internal task counts (completed vs remaining), interrupted step k/N, crashed exit, needs-condition status, and local read-only GitHub sync badges in Antigravity's left sidebar and Aux Pane.",
+  "suggestedPrompts": [
+    "Check current sidebar progress across all tracked projects",
+    "Update current task status to needs_condition with a condition note"
+  ]
+}
