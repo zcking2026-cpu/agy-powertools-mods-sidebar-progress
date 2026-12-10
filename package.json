@@ -1,0 +1,13 @@
+{
+  "name": "agy-powertools-mods-sidebar-progress",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity 2.0 companion plugin showing per-project task progress, interrupted/crashed/needs-condition status, and local GitHub sync badges in the left sidebar and Aux Pane.",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
