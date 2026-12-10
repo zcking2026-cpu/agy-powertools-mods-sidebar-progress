@@ -1,0 +1,202 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import {
+  createStepReader,
+  normalizeNativeSteps,
+  parseChecklistMarkdown
+} from '../src/step-reader.mjs';
+
+function mkAppDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'ptmod-step-'));
+}
+
+function writeBrainFile(appDataDir, cid, relPath, content) {
+  const full = path.join(appDataDir, 'brain', cid, relPath);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, content, 'utf8');
+  return full;
+}
+
+test('normalizeNativeSteps counts done ONLY in numerator and separates skipped', () => {
+  const res = normalizeNativeSteps([
+    { title: 'Step 1', status: 'done' },
+    { title: 'Step 2', status: 'done' },
+    { title: 'Step 3', status: 'skipped' },
+    { title: 'Step 4', status: 'in_progress' },
+    { title: 'Step 5', status: 'pending' }
+  ]);
+  assert.equal(res.completedSteps, 2);
+  assert.equal(res.skippedSteps, 1);
+  assert.equal(res.totalSteps, 5);
+  assert.equal(res.remainingSteps, 2);
+  assert.equal(res.hasFailedStep, false);
+  assert.equal(res.currentStepIndex, 4);
+  assert.equal(res.currentStepTitle, 'Step 4');
+});
+
+test('parseChecklistMarkdown counts leaf checkboxes only', () => {
+  const md = [
+    '- [ ] Parent task',
+    '  - [x] Child done',
+    '  - [/] Child running',
+    '  - [ ] Child pending',
+    '- [x] Standalone done'
+  ].join('\n');
+  const items = parseChecklistMarkdown(md);
+  assert.equal(items.length, 4);
+  assert.equal(items.filter((i) => i.status === 'done').length, 2);
+  assert.equal(items.filter((i) => i.status === 'in_progress').length, 1);
+  assert.equal(items.filter((i) => i.status === 'pending').length, 1);
+});
+
+test('reads single transcript.jsonl latest update_steps and trailing unrecovered error', () => {
+  const appDir = mkAppDir();
+  try {
+    const cid = 'conv-single-1';
+    const lines = [
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'update_steps', args: { steps: JSON.stringify([{ title: 'A', status: 'in_progress' }, { title: 'B', status: 'pending' }]) } }]
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'update_steps', args: { steps: [{ title: 'A', status: 'done' }, { title: 'B', status: 'failed' }] } }]
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'ERROR_MESSAGE',
+        content: 'Upstream 503 overloaded'
+      })
+    ].join('\n') + '\n';
+    writeBrainFile(appDir, cid, '.system_generated/logs/transcript.jsonl', lines);
+
+    const reader = createStepReader({ appDataDir: appDir });
+    const res = reader.readConversationSteps(cid);
+    assert.equal(res.scanStatus, 'found');
+    assert.equal(res.source, 'update_steps');
+    assert.equal(res.completedSteps, 1);
+    assert.equal(res.totalSteps, 2);
+    assert.equal(res.hasFailedStep, true);
+    assert.equal(res.currentStepIndex, 2);
+    assert.equal(res.trailingError.hasError, true);
+    assert.match(res.trailingError.message, /503/);
+
+    // Subsequent valid planner response clears trailingError
+    fs.appendFileSync(
+      path.join(appDir, 'brain', cid, '.system_generated/logs/transcript.jsonl'),
+      JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', content: 'Recovered and completed.' }) + '\n',
+      'utf8'
+    );
+    const res2 = reader.readConversationSteps(cid);
+    assert.equal(res2.trailingError.hasError, false);
+  } finally {
+    fs.rmSync(appDir, { recursive: true, force: true });
+  }
+});
+
+test('multi-chunk reverse scan tolerates truncated tail and preserves cached steps on budget_exhausted', () => {
+  const appDir = mkAppDir();
+  try {
+    const cid = 'conv-chunks-1';
+    writeBrainFile(
+      appDir,
+      cid,
+      '.system_generated/logs/chunks/transcript/00000000.jsonl',
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{
+          name: 'update_steps',
+          args: {
+            steps: JSON.stringify([
+              { title: 'S1', status: 'done' },
+              { title: 'S2', status: 'done' },
+              { title: 'S3', status: 'done' },
+              { title: 'S4', status: 'in_progress' },
+              { title: 'S5', status: 'pending' }
+            ])
+          }
+        }]
+      }) + '\n{"truncated_line": true'
+    );
+
+    const reader = createStepReader({ appDataDir: appDir, defaultMaxChunks: 8, deepMaxChunks: 24 });
+    const initial = reader.readConversationSteps(cid);
+    assert.equal(initial.scanStatus, 'found');
+    assert.equal(initial.completedSteps, 3);
+    assert.equal(initial.totalSteps, 5);
+    assert.equal(initial.staleSteps, false);
+
+    // Append 9 noisy chunks without update_steps so default 8-chunk tail scan hits budget
+    for (let i = 1; i <= 9; i++) {
+      const name = String(i).padStart(8, '0') + '.jsonl';
+      writeBrainFile(
+        appDir,
+        cid,
+        `.system_generated/logs/chunks/transcript/${name}`,
+        JSON.stringify({ step_index: 10 + i, type: 'TOOL_RESULT', content: 'noisy log ' + i }) + '\n'
+      );
+    }
+
+    const budgeted = reader.readConversationSteps(cid);
+    assert.equal(budgeted.scanStatus, 'budget_exhausted');
+    assert.equal(budgeted.completedSteps, 3);
+    assert.equal(budgeted.totalSteps, 5);
+    assert.equal(budgeted.staleSteps, true);
+
+    // Deep scan recovers full chunk 00000000.jsonl cleanly
+    const deepRes = reader.readConversationSteps(cid, { deep: true });
+    assert.equal(deepRes.scanStatus, 'found');
+    assert.equal(deepRes.completedSteps, 3);
+    assert.equal(deepRes.totalSteps, 5);
+    assert.equal(deepRes.staleSteps, false);
+  } finally {
+    fs.rmSync(appDir, { recursive: true, force: true });
+  }
+});
+
+test('task.md fallback respects mtime precedence and rejects invalid conversationId', () => {
+  const appDir = mkAppDir();
+  try {
+    const cid = 'conv-taskmd-1';
+    const taskPath = writeBrainFile(appDir, cid, 'task.md', '- [x] A\n- [ ] B\n- [ ] C\n');
+    const reader = createStepReader({ appDataDir: appDir });
+
+    const r1 = reader.readConversationSteps(cid);
+    assert.equal(r1.scanStatus, 'found');
+    assert.equal(r1.source, 'task.md');
+    assert.equal(r1.completedSteps, 1);
+    assert.equal(r1.totalSteps, 3);
+
+    // Newer update_steps wins over older task.md
+    const older = new Date(Date.now() - 60_000);
+    fs.utimesSync(taskPath, older, older);
+    writeBrainFile(
+      appDir,
+      cid,
+      '.system_generated/logs/transcript.jsonl',
+      JSON.stringify({
+        step_index: 5,
+        created_at: new Date().toISOString(),
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'update_steps', args: { steps: [{ title: 'X', status: 'done' }, { title: 'Y', status: 'done' }] } }]
+      }) + '\n'
+    );
+    const r2 = reader.readConversationSteps(cid);
+    assert.equal(r2.source, 'update_steps');
+    assert.equal(r2.completedSteps, 2);
+    assert.equal(r2.totalSteps, 2);
+
+    // Path traversal rejected
+    const bad = reader.readConversationSteps('../escape');
+    assert.equal(bad.scanStatus, 'missing');
+  } finally {
+    fs.rmSync(appDir, { recursive: true, force: true });
+  }
+});
