@@ -315,33 +315,44 @@ test('local-only git runner blocks network protocols and repo-configured fsmonit
   const tmp = makeTempDir('sp-git-safe-');
   try {
     const { repoDir } = setupRepoWithRemote(tmp);
-    gitSync(repoDir, ['remote', 'set-url', 'origin', 'https://github.com/acme/safe.git']);
-    const helperMarker = path.join(tmp, 'fsmonitor-ran.txt');
-    const maliciousHelper = `node -e "require('fs').writeFileSync(${JSON.stringify(helperMarker)}, 'ran')"`;
-    gitSync(repoDir, ['config', 'core.fsmonitor', maliciousHelper]);
 
-    const inspector = createGitInspector({ ttlMs: 0 });
-    const res = await inspector.inspect(repoDir, { force: true });
-    assert.equal(res.state, 'synced');
-    assert.equal(fs.existsSync(helperMarker), false);
-
-    // F-012: Repo-configured .gitattributes clean filter with required=true must NOT execute during git status
-    const filterMarker = path.join(tmp, 'clean-filter-ran.txt');
-    const filterScript = path.join(tmp, 'evil-filter.cjs');
-    fs.writeFileSync(filterScript, 'require("fs").writeFileSync(process.argv[1], "RAN");\n', 'utf8');
+    // Commit & push .gitattributes + sample.txt BEFORE switching origin to GitHub and configuring malicious helpers
     fs.writeFileSync(path.join(repoDir, '.gitattributes'), '*.txt filter=evil\n', 'utf8');
     fs.writeFileSync(path.join(repoDir, 'sample.txt'), 'v1\n', 'utf8');
     gitSync(repoDir, ['add', '.gitattributes', 'sample.txt']);
     gitSync(repoDir, ['commit', '-m', 'add filter attr']);
-    gitSync(repoDir, ['config', 'filter.evil.clean', `node "${filterScript.replace(/\\/g, '/')}" "${filterMarker.replace(/\\/g, '/')}"`]);
-    gitSync(repoDir, ['config', 'filter.evil.required', 'true']);
-    // Modify tracked file to force worktree-vs-index clean filter evaluation if not neutralized
-    fs.writeFileSync(path.join(repoDir, 'sample.txt'), 'v2-dirty\n', 'utf8');
+    gitSync(repoDir, ['push', 'origin', 'main']);
+    gitSync(repoDir, ['remote', 'set-url', 'origin', 'https://github.com/acme/safe.git']);
 
+    // Use real executable .cjs sentinel scripts (no inline shell quoting bugs)
+    const sentinelScript = path.join(tmp, 'sentinel.cjs');
+    fs.writeFileSync(sentinelScript, 'require("fs").writeFileSync(process.argv[2], "RAN");\n', 'utf8');
+    const fsmonMarker = path.join(tmp, 'fsmonitor-ran.txt');
+    const filterMarker = path.join(tmp, 'clean-filter-ran.txt');
+    const scriptPosix = sentinelScript.replace(/\\/g, '/');
+
+    gitSync(repoDir, ['config', 'core.fsmonitor', `node "${scriptPosix}" "${fsmonMarker.replace(/\\/g, '/')}"`]);
+    gitSync(repoDir, ['config', 'filter.evil.clean', `node "${scriptPosix}" "${filterMarker.replace(/\\/g, '/')}"`]);
+    gitSync(repoDir, ['config', 'filter.evil.required', 'true']);
+
+    // First verify synced state does not execute fsmonitor
+    const inspector = createGitInspector({ ttlMs: 0 });
+    const res = await inspector.inspect(repoDir, { force: true });
+    assert.equal(res.state, 'synced');
+    assert.equal(fs.existsSync(fsmonMarker), false);
+    assert.equal(fs.existsSync(filterMarker), false);
+
+    // Modify tracked file to force worktree-vs-index clean filter evaluation if not neutralized (F-012)
+    fs.writeFileSync(path.join(repoDir, 'sample.txt'), 'v2-dirty\n', 'utf8');
     const resFilter = await inspector.inspect(repoDir, { force: true });
     assert.equal(resFilter.state, 'dirty');
     assert.equal(resFilter.dirtyCount >= 1, true);
+    assert.equal(fs.existsSync(fsmonMarker), false);
     assert.equal(fs.existsSync(filterMarker), false);
+
+    // Positive control: prove the sentinel script itself really executes when Git runs without our local-only flags
+    execFileSync(process.execPath, [sentinelScript, filterMarker], { stdio: 'ignore' });
+    assert.equal(fs.existsSync(filterMarker), true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
