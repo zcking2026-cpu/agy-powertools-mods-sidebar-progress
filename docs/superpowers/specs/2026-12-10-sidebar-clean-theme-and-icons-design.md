@@ -43,27 +43,27 @@ The user wants:
 ## 4. Detailed UI & DOM Design
 
 ### 4.1 Project Directory Row (`[data-testid="project-header"]`)
-- **Row surface** (`tintSidebarRows === true`): apply `data-ptmod-sp-project-row="true"` to `[data-testid="project-header"]` (and subtle wrapper radius) giving one consistent calm header tint (`color-mix(in srgb, var(--primary, #3b82f6) 9%, transparent)` + subtle bottom hairline `color-mix(in srgb, var(--border, #2f3542) 55%, transparent)`).
+- **Row surface** (`tintSidebarRows === true`): apply `data-ptmod-sp-project-row="true"` to `[data-testid="project-header-container"]` (falling back to `[data-testid="project-header"]` when standalone) giving one consistent calm elevated header surface (`color-mix(in srgb, var(--primary, #60a5fa) 12%, var(--sidebar-accent, var(--secondary, #1e2330)))`) with a crisp `1px` inset outline hairline (`color-mix(in srgb, var(--primary, #60a5fa) 16%, var(--sidebar-border, var(--border, rgba(148,163,184,0.16))))`) and transparent nested `[data-testid="project-header"]`.
 - **Native folder icon replacement** (`replaceNativeIcons === true`):
   - Locate leading non-interactive native `<svg>` inside `headerEl` (if 2 leading SVGs exist—collapse chevron + folder—target the 2nd folder SVG so chevron rotation remains intact; if 1 leading SVG exists, replace it).
   - Mark native `<svg>` with `data-ptmod-sp-native-icon="hidden"` (`display: none !important`), and insert a sibling `<span class="ptmod-sp-icon-slot" data-agy-ext-root="agy-powertools-mods-sidebar-progress">` containing a crisp 15x15 custom vector folder SVG with a subtle colored status corner dot reflecting `headlineStatus` (so collapsed folders still signal urgent states at a glance).
 - **Compact right-side indicator**:
   - Borderless inline flex group `.ptmod-sp-meta` (interactive hover/click trigger with `event.isTrusted === true` guard preserved):
     - Task progress fraction: `completedTaskCount/totalVisibleTasks` (e.g. `2/3`), or crisp `✓` when all completed (`remainingTaskCount === 0 && unknownTaskCount === 0 && completedTaskCount > 0`), colored subtly by `headlineStatus` tone; hidden when idle.
-    - Compact GitHub indicator: tiny 12x12 GitHub-branch/git SVG icon + ultra-short delta only when actionable (`↑2`, `↓1`, `↑2↓1`, `✎3`, `!` for detached/non-GH/no-upstream, subtle green check when synced, muted dot when untracked/loading). Full status text stays in hover/click card.
+    - Compact GitHub indicator: tiny 13x13 Lucide git-branch SVG icon + ultra-short delta only when actionable (`↑2`, `↓1`, `↑2↓1`, `✎3`, `!` for detached/non-GH/no-upstream, subtle green check when synced, faint `git-branch-off` outline when untracked/loading so it never clashes with adjacent `⋮`). Full status text stays in hover/click card.
 
 ### 4.2 Child Conversation Row (`.agy-sidebar-row`)
-- **Row surface** (`tintSidebarRows === true`): apply `data-ptmod-sp-task-status="<effectiveStatus>"` on `.agy-sidebar-row`:
-  - `completed`: soft green tint (`7%`) + green left accent bar (`2.5px`)
-  - `running`: soft blue tint (`11%`) + pulsing blue left accent bar
+- **Row surface** (`tintSidebarRows === true`): apply `data-ptmod-sp-task-status="<effectiveStatus>"` on `.agy-sidebar-row` using opaque `--sidebar`-blended row surface colors (`--ptmod-sp-row-bg`) so native `.agy-row-actions` hover fade matches seamlessly without dark patches:
+  - `completed`: soft green tint (`8%`) + green left accent bar (`2.5px`)
+  - `running`: soft blue tint (`11%`) + steady blue left accent bar (harmonizing cleanly with `agy-powertools`'s running beam)
   - `needs_condition`: soft purple tint (`12%`) + purple left accent bar
   - `interrupted`: soft amber tint (`11%`) + amber left accent bar
   - `crashed`: soft red tint (`13%`) + red left accent bar
-  - `in_progress` / `paused`: soft blue/muted tint (`8%`) + subtle left accent bar
+  - `in_progress` / `paused`: soft blue/muted tint (`8%`/`7%`) + subtle left accent bar
   - `unknown`: subtle neutral muted tint (`5%`) + muted left accent bar
 - **Native icon & spinner replacement** (`replaceNativeIcons === true`):
-  - Mark any native non-interactive leading `<svg>` inside `a[href^="/c/"]` and any native 4-dot/spinner element inside `.agy-sidebar-row` (skipping interactive buttons and `[data-agy-powertools-root]`) with `data-ptmod-sp-native-icon="hidden"`.
-  - Mount a crisp 14x14 status SVG icon (`✓`, `✕`, `⏳`, `⏸`, animated `●`, `◐`, `？`) in a `.ptmod-sp-task-icon` slot at the leading edge of `a[href^="/c/"]` (clicks remain on the link; clicking the trailing step/icon trigger opens the quick-action popover).
+  - Mark any native non-interactive leading `<svg>` inside `a[href^="/c/"]` and any native 4-dot/spinner element inside `.agy-sidebar-row` (skipping interactive buttons and `[data-agy-powertools-root]` / `[data-agy-management-page]`) with `data-ptmod-sp-native-icon="hidden"`.
+  - Mount a crisp 14x14 Lucide open-stroke status SVG icon (`✓`, `✕`, `⏳`, `⏸`, smooth-rotating Loader2 arc for `running`, `◐`, `？`) directly at the leading flex edge of `.agy-sidebar-row` (`rowEl.firstChild`, outside `a[href^="/c/"]` so inner link layouts never overlap title text). Render updates are signature-gated and idempotent so CSS animations never reset on host mutations or chat streaming.
 - **Compact right-side indicator**:
   - Show ONLY borderless tabular step count `3/7` when `totalSteps > 0 && effectiveStatus !== 'completed'` (colored subtly to match status); omit text completely otherwise. Clicking the right-side compact hit target opens the existing trusted quick-action popover (`✓ 完成`, `⏳ 待条件`, `✕ 异常`, `恢复自动`, `归档`).
 

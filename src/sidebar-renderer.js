@@ -2,13 +2,14 @@ const EXT_ROOT_ID = 'agy-powertools-mods-sidebar-progress';
 const STYLE_ID = 'ptmod-sp-style';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const PROTECTED_SELECTOR = '[data-agy-ext-root],[data-agy-powertools-root],[data-agy-management-page]';
+const SIDEBAR_ROOT_SELECTOR = '[role="navigation"][aria-label="Sidebar"],[role="navigation"][data-agy-original-aria-label="Sidebar"]';
 
 const TONE_COLOR = Object.freeze({
   success: 'var(--success,#22c55e)',
   error: 'var(--error,#ef4444)',
   warning: 'var(--warning,#f59e0b)',
   condition: '#a855f7',
-  primary: 'var(--primary,#3b82f6)',
+  primary: 'var(--primary,#60a5fa)',
   muted: 'var(--muted-foreground,#94a3b8)'
 });
 
@@ -26,46 +27,117 @@ const STATUS_TONE = Object.freeze({
 
 const STYLESHEET = `
 [data-ptmod-sp-native-icon="hidden"]{display:none!important}
-[data-ptmod-sp-project-row="true"]{background:color-mix(in srgb,var(--primary,#3b82f6) 9%,transparent);border-radius:7px;box-shadow:inset 0 -1px 0 color-mix(in srgb,var(--border,#2f3542) 45%,transparent);transition:background .15s ease}
-[data-ptmod-sp-project-row="true"]:hover{background:color-mix(in srgb,var(--primary,#3b82f6) 14%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status]{position:relative;border-radius:6px;transition:background .15s ease}
-.agy-sidebar-row[data-ptmod-sp-task-status]::before{content:"";position:absolute;left:2px;top:5px;bottom:5px;width:2.5px;border-radius:999px;pointer-events:none;background:var(--ptmod-sp-accent,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="completed"]{--ptmod-sp-accent:var(--success,#22c55e);background:color-mix(in srgb,var(--success,#22c55e) 7%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="completed"]:hover{background:color-mix(in srgb,var(--success,#22c55e) 11%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="running"]{--ptmod-sp-accent:var(--primary,#3b82f6);background:color-mix(in srgb,var(--primary,#3b82f6) 11%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="running"]:hover{background:color-mix(in srgb,var(--primary,#3b82f6) 15%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="running"]::before{animation:ptmod-sp-pulse 1.5s ease-in-out infinite}
-.agy-sidebar-row[data-ptmod-sp-task-status="needs_condition"]{--ptmod-sp-accent:#a855f7;background:color-mix(in srgb,#a855f7 12%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="needs_condition"]:hover{background:color-mix(in srgb,#a855f7 16%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="interrupted"]{--ptmod-sp-accent:var(--warning,#f59e0b);background:color-mix(in srgb,var(--warning,#f59e0b) 11%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="interrupted"]:hover{background:color-mix(in srgb,var(--warning,#f59e0b) 15%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="crashed"]{--ptmod-sp-accent:var(--error,#ef4444);background:color-mix(in srgb,var(--error,#ef4444) 13%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="crashed"]:hover{background:color-mix(in srgb,var(--error,#ef4444) 17%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="in_progress"]{--ptmod-sp-accent:var(--primary,#3b82f6);background:color-mix(in srgb,var(--primary,#3b82f6) 8%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="in_progress"]:hover{background:color-mix(in srgb,var(--primary,#3b82f6) 12%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="paused"]{--ptmod-sp-accent:var(--muted-foreground,#94a3b8);background:color-mix(in srgb,var(--muted-foreground,#94a3b8) 7%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="paused"]:hover{background:color-mix(in srgb,var(--muted-foreground,#94a3b8) 11%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="unknown"]{--ptmod-sp-accent:color-mix(in srgb,var(--muted-foreground,#94a3b8) 65%,transparent);background:color-mix(in srgb,var(--muted-foreground,#94a3b8) 5%,transparent)}
-.agy-sidebar-row[data-ptmod-sp-task-status="unknown"]:hover{background:color-mix(in srgb,var(--muted-foreground,#94a3b8) 9%,transparent)}
+[data-testid="project-header-container"][data-ptmod-sp-project-row="true"],
+[data-testid="project-header"][data-ptmod-sp-project-row="true"]{
+  --ptmod-sp-proj-bg:color-mix(in srgb,var(--primary,#60a5fa) 12%,var(--sidebar-accent,var(--secondary,#1e2330)));
+  background-color:var(--ptmod-sp-proj-bg);
+  border-radius:7px;
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--primary,#60a5fa) 16%,var(--sidebar-border,var(--border,rgba(148,163,184,0.16))));
+  transition:background-color .15s ease
+}
+[data-testid="project-header-container"][data-ptmod-sp-project-row="true"]:hover,
+[data-testid="project-header"][data-ptmod-sp-project-row="true"]:hover{
+  background-color:color-mix(in srgb,var(--primary,#60a5fa) 17%,var(--sidebar-accent,var(--secondary,#252b3b)))
+}
+[data-testid="project-header-container"][data-ptmod-sp-project-row="true"] [data-testid="project-header"]{background:transparent}
+.agy-sidebar-row[data-ptmod-sp-task-status]{
+  position:relative;
+  border-radius:6px;
+  background-color:var(--ptmod-sp-row-bg,transparent)
+}
+.agy-sidebar-row[data-ptmod-sp-task-status]::before{
+  content:"";
+  position:absolute;
+  left:2px;
+  top:5px;
+  bottom:5px;
+  width:2.5px;
+  border-radius:999px;
+  pointer-events:none;
+  background:var(--ptmod-sp-accent,transparent)
+}
+.agy-sidebar-row[data-ptmod-sp-task-status] .agy-row-actions{
+  --sidebar:var(--ptmod-sp-row-bg);
+  --sidebar-accent:var(--ptmod-sp-row-bg);
+  --sidebar-secondary:var(--ptmod-sp-row-bg);
+  background:linear-gradient(to left,var(--ptmod-sp-row-bg) 68%,transparent)!important
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="completed"]{
+  --ptmod-sp-accent:var(--success,#22c55e);
+  --ptmod-sp-row-bg:color-mix(in srgb,var(--success,#22c55e) 8%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="completed"]:hover{
+  --ptmod-sp-row-bg:color-mix(in srgb,var(--success,#22c55e) 12%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="running"]{
+  --ptmod-sp-accent:var(--primary,#3b82f6);
+  --ptmod-sp-row-bg:color-mix(in srgb,var(--primary,#3b82f6) 11%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="running"]:hover{
+  --ptmod-sp-row-bg:color-mix(in srgb,var(--primary,#3b82f6) 15%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-agy-sb-running="true"][data-ptmod-sp-task-status="running"]::before{opacity:.65}
+.agy-sidebar-row[data-ptmod-sp-task-status="needs_condition"]{
+  --ptmod-sp-accent:#a855f7;
+  --ptmod-sp-row-bg:color-mix(in srgb,#a855f7 12%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="needs_condition"]:hover{
+  --ptmod-sp-row-bg:color-mix(in srgb,#a855f7 16%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="interrupted"]{
+  --ptmod-sp-accent:var(--warning,#f59e0b);
+  --ptmod-sp-row-bg:color-mix(in srgb,var(--warning,#f59e0b) 11%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="interrupted"]:hover{
+  --ptmod-sp-row-bg:color-mix(in srgb,var(--warning,#f59e0b) 15%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="crashed"]{
+  --ptmod-sp-accent:var(--error,#ef4444);
+  --ptmod-sp-row-bg:color-mix(in srgb,var(--error,#ef4444) 13%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="crashed"]:hover{
+  --ptmod-sp-row-bg:color-mix(in srgb,var(--error,#ef4444) 17%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="in_progress"]{
+  --ptmod-sp-accent:var(--primary,#3b82f6);
+  --ptmod-sp-row-bg:color-mix(in srgb,var(--primary,#3b82f6) 8%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="in_progress"]:hover{
+  --ptmod-sp-row-bg:color-mix(in srgb,var(--primary,#3b82f6) 12%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="paused"]{
+  --ptmod-sp-accent:var(--muted-foreground,#94a3b8);
+  --ptmod-sp-row-bg:color-mix(in srgb,var(--muted-foreground,#94a3b8) 7%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="paused"]:hover{
+  --ptmod-sp-row-bg:color-mix(in srgb,var(--muted-foreground,#94a3b8) 11%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="unknown"]{
+  --ptmod-sp-accent:color-mix(in srgb,var(--muted-foreground,#94a3b8) 65%,transparent);
+  --ptmod-sp-row-bg:color-mix(in srgb,var(--muted-foreground,#94a3b8) 5%,var(--sidebar,#14171f))
+}
+.agy-sidebar-row[data-ptmod-sp-task-status="unknown"]:hover{
+  --ptmod-sp-row-bg:color-mix(in srgb,var(--muted-foreground,#94a3b8) 9%,var(--sidebar,#14171f))
+}
 .ptmod-sp-icon-slot{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;vertical-align:middle}
-.ptmod-sp-folder-slot{width:15px;height:15px;color:var(--primary,#60a5fa)}
-.ptmod-sp-task-icon{width:14px;height:14px;pointer-events:auto}
+.ptmod-sp-folder-slot{width:15px;height:15px;color:color-mix(in srgb,var(--sidebar-foreground,var(--foreground,#e5e7eb)) 72%,transparent)}
+.ptmod-sp-task-icon{width:14px;height:14px;margin-left:8px;margin-right:4px;pointer-events:auto}
 .ptmod-sp-icon-prepended{margin-right:5px}
 .ptmod-sp-svg{display:block;flex-shrink:0}
+@keyframes ptmod-sp-spin{to{transform:rotate(360deg)}}
+.ptmod-sp-spin{transform-origin:50% 50%;animation:ptmod-sp-spin 1.05s linear infinite}
 .ptmod-sp-wrap{display:inline-flex;align-items:center;gap:5px;margin-left:auto;padding-left:6px;flex-shrink:0;max-width:48%;pointer-events:auto}
-.ptmod-sp-row-wrap{display:inline-flex;align-items:center;gap:4px;margin-left:auto;padding-left:6px;flex-shrink:0;pointer-events:auto}
-.ptmod-sp-trigger{display:inline-flex;align-items:center;gap:2.5px;font-size:11px;line-height:1.2;font-weight:var(--agy-fw-medium,500);font-variant-numeric:tabular-nums;padding:1px 3px;border-radius:4px;white-space:nowrap;border:none;background:transparent;cursor:pointer;user-select:none;transition:background .15s ease,opacity .15s ease}
-.ptmod-sp-trigger:hover{background:color-mix(in srgb,var(--foreground,#e6e8ee) 10%,transparent)}
+.ptmod-sp-row-wrap{display:inline-flex;align-items:center;gap:4px;margin-left:auto;padding-left:6px;padding-right:4px;flex-shrink:0;pointer-events:auto}
+.ptmod-sp-trigger{display:inline-flex;align-items:center;gap:2.5px;font-size:11px;line-height:1.2;font-weight:var(--agy-fw-medium,500);font-variant-numeric:tabular-nums;padding:1px 3px;border-radius:4px;white-space:nowrap;border:none;background:transparent;cursor:pointer;user-select:none;transition:background-color .15s ease,opacity .15s ease}
+.ptmod-sp-trigger:hover{background-color:color-mix(in srgb,var(--foreground,#e6e8ee) 10%,transparent)}
 .ptmod-sp-row-action-dot{opacity:0;padding:1px 2px}
-.agy-sidebar-row:hover .ptmod-sp-row-action-dot,.ptmod-sp-row-action-dot:focus-visible{opacity:.78}
+.agy-sidebar-row:hover .ptmod-sp-row-action-dot,.ptmod-sp-row-action-dot:focus-visible{opacity:.75}
 .ptmod-sp-tone-success{color:var(--success,#4ade80)}
 .ptmod-sp-tone-error{color:var(--error,#f87171)}
 .ptmod-sp-tone-warning{color:var(--warning,#fbbf24)}
 .ptmod-sp-tone-condition{color:#c084fc}
 .ptmod-sp-tone-primary{color:var(--primary,#60a5fa)}
 .ptmod-sp-tone-muted{color:var(--muted-foreground,#94a3b8)}
-@keyframes ptmod-sp-pulse{0%,100%{opacity:1}50%{opacity:.45}}
-.ptmod-sp-live{animation:ptmod-sp-pulse 1.5s ease-in-out infinite}
 .ptmod-sp-float{position:fixed;z-index:2147483000;min-width:250px;max-width:360px;background:var(--card,#181b22);color:var(--foreground,#e6e8ee);border:1px solid var(--border,#2f3542);border-radius:10px;padding:10px 12px;box-shadow:0 10px 28px rgba(0,0,0,.35);font-size:12px;line-height:1.45}
 .ptmod-sp-float-title{font-weight:var(--agy-fw-semibold,600);font-size:12.5px;margin-bottom:4px;word-break:break-word}
 .ptmod-sp-float-sub{font-size:11px;color:var(--muted-foreground,#94a3b8);margin-bottom:6px;word-break:break-all}
@@ -90,6 +162,17 @@ function isTrustedUserEvent(ev) {
 
 function getToneForStatus(status) {
   return STATUS_TONE[status] || 'muted';
+}
+
+function setAttrIfChanged(el, name, val) {
+  if (!el) return;
+  const next = String(val);
+  if (el.getAttribute?.(name) !== next) el.setAttribute(name, next);
+}
+
+function removeAttrIfPresent(el, name) {
+  if (!el) return;
+  if (hasAttr(el, name)) el.removeAttribute(name);
 }
 
 function readElClassString(el) {
@@ -379,6 +462,8 @@ export function createSidebarRenderer(doc, {
   const decoratedHeaders = new Set();
   const decoratedSurfaces = new Set();
   const decoratedRows = new Set();
+  const latestHeaderContext = new WeakMap();
+  const latestRowContext = new WeakMap();
 
   function heartbeat() {
     if (!disposed) lastHeartbeatMs = Date.now();
@@ -436,25 +521,24 @@ export function createSidebarRenderer(doc, {
     return node;
   }
 
+  // Native Lucide-matched monochrome outline folder + subtle top-right status dot
   function buildFolderIconSvg(dotTone, showDot) {
     const kids = [
       svgEl('path', {
-        d: 'M2 4.25A1.25 1.25 0 0 1 3.25 3h2.9c.36 0 .7.16.93.44l.66.78c.19.22.46.35.76.35h4.25A1.25 1.25 0 0 1 14 5.82v5.93A1.25 1.25 0 0 1 12.75 13H3.25A1.25 1.25 0 0 1 2 11.75Z',
-        fill: 'currentColor',
-        'fill-opacity': '0.14',
+        d: 'M2 4.5A1.25 1.25 0 0 1 3.25 3.25h2.65c.35 0 .68.16.9.43l.64.78c.18.22.45.35.74.35h4.57A1.25 1.25 0 0 1 14 6.06v5.69A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75Z',
+        fill: 'none',
         stroke: 'currentColor',
-        'stroke-width': '1.35',
+        'stroke-width': '1.5',
+        'stroke-linecap': 'round',
         'stroke-linejoin': 'round'
       })
     ];
     if (showDot) {
       kids.push(svgEl('circle', {
-        cx: '12.6',
-        cy: '12.1',
-        r: '2.65',
-        fill: TONE_COLOR[dotTone] || TONE_COLOR.muted,
-        stroke: 'var(--sidebar,#14171f)',
-        'stroke-width': '1.2'
+        cx: '13.2',
+        cy: '3.4',
+        r: '2.05',
+        fill: TONE_COLOR[dotTone] || TONE_COLOR.muted
       }));
     }
     return svgEl('svg', {
@@ -467,57 +551,57 @@ export function createSidebarRenderer(doc, {
     }, ...kids);
   }
 
+  // Native Lucide-matched clean open-stroke task status icons (smooth Loader2 arc for running)
   function buildTaskStatusSvg(status, size = 14) {
-    const isLive = status === 'running';
-    const baseCircle = svgEl('circle', {
+    const ring = svgEl('circle', {
       cx: '8',
       cy: '8',
       r: '6',
-      fill: 'currentColor',
-      'fill-opacity': '0.15',
+      fill: 'none',
       stroke: 'currentColor',
-      'stroke-width': '1.35'
+      'stroke-width': '1.55',
+      'stroke-opacity': '0.82'
     });
     const shapes = [];
     if (status === 'completed') {
       shapes.push(
-        baseCircle,
+        ring,
         svgEl('path', {
-          d: 'M5.2 8.2L7.1 10.1L11 6.1',
+          d: 'M5.4 8.2L7.1 9.9L10.8 6.1',
           stroke: 'currentColor',
-          'stroke-width': '1.6',
+          'stroke-width': '1.65',
           'stroke-linecap': 'round',
           'stroke-linejoin': 'round'
         })
       );
     } else if (status === 'crashed') {
       shapes.push(
-        baseCircle,
+        ring,
         svgEl('path', {
-          d: 'M5.7 5.7L10.3 10.3M10.3 5.7L5.7 10.3',
+          d: 'M5.8 5.8L10.2 10.2M10.2 5.8L5.8 10.2',
           stroke: 'currentColor',
-          'stroke-width': '1.6',
+          'stroke-width': '1.65',
           'stroke-linecap': 'round'
         })
       );
     } else if (status === 'needs_condition') {
       shapes.push(
-        baseCircle,
+        ring,
         svgEl('path', {
-          d: 'M8 4.8V8.1L10.3 9.5',
+          d: 'M8 4.9V8.1L10.2 9.4',
           stroke: 'currentColor',
-          'stroke-width': '1.55',
+          'stroke-width': '1.6',
           'stroke-linecap': 'round',
           'stroke-linejoin': 'round'
         })
       );
     } else if (status === 'interrupted') {
       shapes.push(
-        baseCircle,
+        ring,
         svgEl('path', {
-          d: 'M6.3 5.4V10.6M9.7 5.4V10.6',
+          d: 'M6.45 5.6V10.4M9.55 5.6V10.4',
           stroke: 'currentColor',
-          'stroke-width': '1.6',
+          'stroke-width': '1.65',
           'stroke-linecap': 'round'
         })
       );
@@ -526,53 +610,53 @@ export function createSidebarRenderer(doc, {
         svgEl('circle', {
           cx: '8',
           cy: '8',
-          r: '5.7',
-          fill: 'currentColor',
-          'fill-opacity': '0.16',
+          r: '5.8',
+          fill: 'none',
           stroke: 'currentColor',
-          'stroke-width': '1.35',
-          'stroke-opacity': '0.6'
+          'stroke-width': '1.55',
+          'stroke-opacity': '0.22'
         }),
-        svgEl('circle', {
-          cx: '8',
-          cy: '8',
-          r: '2.7',
-          fill: 'currentColor'
+        svgEl('path', {
+          d: 'M8 2.2A5.8 5.8 0 0 1 13.8 8',
+          stroke: 'currentColor',
+          'stroke-width': '1.7',
+          'stroke-linecap': 'round'
         })
       );
     } else if (status === 'in_progress') {
       shapes.push(
-        baseCircle,
-        svgEl('path', {
-          d: 'M8 2.6A5.4 5.4 0 0 1 8 13.4Z',
-          fill: 'currentColor',
-          'fill-opacity': '0.55'
+        ring,
+        svgEl('circle', {
+          cx: '8',
+          cy: '8',
+          r: '2.1',
+          fill: 'currentColor'
         })
       );
     } else if (status === 'paused') {
       shapes.push(
-        baseCircle,
+        ring,
         svgEl('path', {
-          d: 'M5.4 8H10.6',
+          d: 'M5.5 8H10.5',
           stroke: 'currentColor',
-          'stroke-width': '1.6',
+          'stroke-width': '1.65',
           'stroke-linecap': 'round'
         })
       );
     } else {
       shapes.push(
-        baseCircle,
+        ring,
         svgEl('path', {
           d: 'M6.5 6.4a1.65 1.65 0 1 1 2.35 1.48c-.55.28-.85.6-.85 1.12',
           stroke: 'currentColor',
-          'stroke-width': '1.45',
+          'stroke-width': '1.5',
           'stroke-linecap': 'round'
         }),
         svgEl('circle', { cx: '8', cy: '11.2', r: '0.85', fill: 'currentColor' })
       );
     }
     return svgEl('svg', {
-      className: `ptmod-sp-svg${isLive ? ' ptmod-sp-live' : ''}`,
+      className: `ptmod-sp-svg${status === 'running' ? ' ptmod-sp-spin' : ''}`,
       width: String(size),
       height: String(size),
       viewBox: '0 0 16 16',
@@ -581,28 +665,28 @@ export function createSidebarRenderer(doc, {
     }, ...shapes);
   }
 
+  // Native Lucide-matched git-branch / git-branch-off icons
   function buildGitIconSvg(iconKind) {
+    const shapes = [
+      svgEl('circle', { cx: '4.4', cy: '3.6', r: '1.5', stroke: 'currentColor', 'stroke-width': '1.45' }),
+      svgEl('circle', { cx: '4.4', cy: '12.4', r: '1.5', stroke: 'currentColor', 'stroke-width': '1.45' }),
+      svgEl('path', { d: 'M4.4 5.1V10.9', stroke: 'currentColor', 'stroke-width': '1.45', 'stroke-linecap': 'round' })
+    ];
     if (iconKind === 'muted') {
+      shapes.push(
+        svgEl('circle', { cx: '11.6', cy: '5.5', r: '1.5', stroke: 'currentColor', 'stroke-width': '1.45' }),
+        svgEl('path', { d: 'M2.2 13.8L13.8 2.2', stroke: 'currentColor', 'stroke-width': '1.45', 'stroke-linecap': 'round' })
+      );
       return svgEl('svg', {
         className: 'ptmod-sp-svg',
-        width: '12',
-        height: '12',
+        width: '13',
+        height: '13',
         viewBox: '0 0 16 16',
         fill: 'none',
+        opacity: '0.38',
         'aria-hidden': 'true'
-      }, svgEl('circle', {
-        cx: '8',
-        cy: '8',
-        r: '2.5',
-        fill: 'currentColor',
-        'fill-opacity': '0.55'
-      }));
+      }, ...shapes);
     }
-    const shapes = [
-      svgEl('circle', { cx: '4.4', cy: '3.6', r: '1.5', stroke: 'currentColor', 'stroke-width': '1.35' }),
-      svgEl('circle', { cx: '4.4', cy: '12.4', r: '1.5', stroke: 'currentColor', 'stroke-width': '1.35' }),
-      svgEl('path', { d: 'M4.4 5.1V10.9', stroke: 'currentColor', 'stroke-width': '1.35', 'stroke-linecap': 'round' })
-    ];
     if (iconKind === 'check') {
       shapes.push(svgEl('path', {
         d: 'M8.2 8.4L10 10.2L13.5 6.4',
@@ -613,8 +697,8 @@ export function createSidebarRenderer(doc, {
       }));
     } else if (iconKind === 'dirty') {
       shapes.push(
-        svgEl('circle', { cx: '11.6', cy: '5.5', r: '2.1', fill: 'currentColor' }),
-        svgEl('path', { d: 'M11.6 7.6C11.6 9.8 9.7 10.6 4.4 10.6', stroke: 'currentColor', 'stroke-width': '1.35', 'stroke-linecap': 'round' })
+        svgEl('circle', { cx: '11.6', cy: '5.5', r: '2.05', fill: 'currentColor' }),
+        svgEl('path', { d: 'M11.6 7.6C11.6 9.8 9.7 10.6 4.4 10.6', stroke: 'currentColor', 'stroke-width': '1.45', 'stroke-linecap': 'round' })
       );
     } else if (iconKind === 'alert') {
       shapes.push(
@@ -623,14 +707,14 @@ export function createSidebarRenderer(doc, {
       );
     } else {
       shapes.push(
-        svgEl('circle', { cx: '11.6', cy: '5.5', r: '1.5', stroke: 'currentColor', 'stroke-width': '1.35' }),
-        svgEl('path', { d: 'M11.6 7C11.6 9.6 9.7 10.6 4.4 10.6', stroke: 'currentColor', 'stroke-width': '1.35', 'stroke-linecap': 'round' })
+        svgEl('circle', { cx: '11.6', cy: '5.5', r: '1.5', stroke: 'currentColor', 'stroke-width': '1.45' }),
+        svgEl('path', { d: 'M11.6 7C11.6 9.6 9.7 10.6 4.4 10.6', stroke: 'currentColor', 'stroke-width': '1.45', 'stroke-linecap': 'round' })
       );
     }
     return svgEl('svg', {
       className: 'ptmod-sp-svg',
-      width: '12',
-      height: '12',
+      width: '13',
+      height: '13',
       viewBox: '0 0 16 16',
       fill: 'none',
       'aria-hidden': 'true'
@@ -646,9 +730,9 @@ export function createSidebarRenderer(doc, {
       fill: 'currentColor',
       'aria-hidden': 'true'
     },
-    svgEl('circle', { cx: '3.5', cy: '8', r: '1.25' }),
-    svgEl('circle', { cx: '8', cy: '8', r: '1.25' }),
-    svgEl('circle', { cx: '12.5', cy: '8', r: '1.25' }));
+    svgEl('circle', { cx: '3.5', cy: '8', r: '1.15' }),
+    svgEl('circle', { cx: '8', cy: '8', r: '1.15' }),
+    svgEl('circle', { cx: '12.5', cy: '8', r: '1.15' }));
   }
 
   function trustedBtn(label, handler) {
@@ -808,12 +892,11 @@ export function createSidebarRenderer(doc, {
     return frag;
   }
 
-  function makeTrigger({ className = '', tone = 'muted', isLive = false, onEnter, onLeave, onClick }, ...children) {
+  function makeTrigger({ className = '', tone = 'muted', onEnter, onLeave, onClick }, ...children) {
     const cls = [
       'ptmod-sp-trigger',
       className,
-      `ptmod-sp-tone-${tone || 'muted'}`,
-      isLive ? 'ptmod-sp-live' : ''
+      `ptmod-sp-tone-${tone || 'muted'}`
     ].filter(Boolean).join(' ');
     const node = el('span', { className: cls }, ...children);
     if (onEnter) node.addEventListener('mouseenter', onEnter);
@@ -839,6 +922,16 @@ export function createSidebarRenderer(doc, {
     for (const node of hidden) node.removeAttribute('data-ptmod-sp-native-icon');
   }
 
+  function syncHiddenNativeNodes(hostEl, nextTargets) {
+    const keep = new Set((nextTargets || []).filter(Boolean));
+    for (const prev of hostEl.querySelectorAll('[data-ptmod-sp-native-icon]')) {
+      if (!keep.has(prev)) prev.removeAttribute('data-ptmod-sp-native-icon');
+    }
+    for (const target of keep) {
+      setAttrIfChanged(target, 'data-ptmod-sp-native-icon', 'hidden');
+    }
+  }
+
   function getProjectSurfaceEl(headerEl) {
     return headerEl.closest?.('[data-testid="project-header-container"]') || headerEl;
   }
@@ -848,21 +941,23 @@ export function createSidebarRenderer(doc, {
     clearContainer(headerEl);
     restoreNativeIcons(headerEl);
     const surfaceEl = getProjectSurfaceEl(headerEl);
-    surfaceEl.removeAttribute('data-ptmod-sp-project-row');
-    surfaceEl.removeAttribute('data-ptmod-sp-project-tone');
-    headerEl.removeAttribute('data-ptmod-sp-project-row');
-    headerEl.removeAttribute('data-ptmod-sp-project-tone');
+    removeAttrIfPresent(surfaceEl, 'data-ptmod-sp-project-row');
+    removeAttrIfPresent(surfaceEl, 'data-ptmod-sp-project-tone');
+    removeAttrIfPresent(headerEl, 'data-ptmod-sp-project-row');
+    removeAttrIfPresent(headerEl, 'data-ptmod-sp-project-tone');
     decoratedHeaders.delete(headerEl);
     decoratedSurfaces.delete(surfaceEl);
     decoratedSurfaces.delete(headerEl);
+    latestHeaderContext.delete(headerEl);
   }
 
   function restoreConversationRow(rowEl) {
     if (!rowEl) return;
     clearContainer(rowEl);
     restoreNativeIcons(rowEl);
-    rowEl.removeAttribute('data-ptmod-sp-task-status');
+    removeAttrIfPresent(rowEl, 'data-ptmod-sp-task-status');
     decoratedRows.delete(rowEl);
+    latestRowContext.delete(rowEl);
   }
 
   function restoreSubtree(rootNode) {
@@ -877,17 +972,17 @@ export function createSidebarRenderer(doc, {
       if (rootNode.matches?.('.agy-sidebar-row')) {
         restoreConversationRow(rootNode);
       }
-      if (rootNode.getAttribute?.('data-ptmod-sp-project-row') !== null) {
-        rootNode.removeAttribute?.('data-ptmod-sp-project-row');
-        rootNode.removeAttribute?.('data-ptmod-sp-project-tone');
+      if (hasAttr(rootNode, 'data-ptmod-sp-project-row')) {
+        removeAttrIfPresent(rootNode, 'data-ptmod-sp-project-row');
+        removeAttrIfPresent(rootNode, 'data-ptmod-sp-project-tone');
         decoratedSurfaces.delete(rootNode);
       }
       if (typeof rootNode.querySelectorAll === 'function') {
         for (const h of rootNode.querySelectorAll('[data-testid="project-header"]')) restoreProjectHeader(h);
         for (const r of rootNode.querySelectorAll('.agy-sidebar-row')) restoreConversationRow(r);
         for (const s of rootNode.querySelectorAll('[data-ptmod-sp-project-row]')) {
-          s.removeAttribute('data-ptmod-sp-project-row');
-          s.removeAttribute('data-ptmod-sp-project-tone');
+          removeAttrIfPresent(s, 'data-ptmod-sp-project-row');
+          removeAttrIfPresent(s, 'data-ptmod-sp-project-tone');
           decoratedSurfaces.delete(s);
         }
         clearContainer(rootNode);
@@ -899,165 +994,238 @@ export function createSidebarRenderer(doc, {
   }
 
   function renderProjectHeader(headerEl, hid, proj, mappingRevision, { tintSidebarRows, replaceNativeIcons }) {
-    restoreProjectHeader(headerEl);
-    if (!proj || proj.ignored) return;
+    if (!proj || proj.ignored) {
+      restoreProjectHeader(headerEl);
+      return;
+    }
 
     const compactProgress = proj.compactProgress || deriveFallbackCompactProgress(proj);
     const compactGit = proj.compactGit || deriveFallbackCompactGit(proj.git);
     const dotTone = compactProgress.dotTone || getToneForStatus(proj.headlineStatus);
     const showDot = Boolean(compactProgress.visible || (proj.headlineStatus && proj.headlineStatus !== 'idle'));
-
     const surfaceEl = getProjectSurfaceEl(headerEl);
+
+    // Always refresh live context for hover/popover handlers without recreating DOM nodes
+    latestHeaderContext.set(headerEl, { hid, proj, mappingRevision, surfaceEl });
     decoratedHeaders.add(headerEl);
+
     if (tintSidebarRows) {
-      surfaceEl.setAttribute('data-ptmod-sp-project-row', 'true');
-      surfaceEl.setAttribute('data-ptmod-sp-project-tone', dotTone);
+      setAttrIfChanged(surfaceEl, 'data-ptmod-sp-project-row', 'true');
+      setAttrIfChanged(surfaceEl, 'data-ptmod-sp-project-tone', dotTone);
       decoratedSurfaces.add(surfaceEl);
+    } else {
+      removeAttrIfPresent(surfaceEl, 'data-ptmod-sp-project-row');
+      removeAttrIfPresent(surfaceEl, 'data-ptmod-sp-project-tone');
+      removeAttrIfPresent(headerEl, 'data-ptmod-sp-project-row');
+      removeAttrIfPresent(headerEl, 'data-ptmod-sp-project-tone');
+      decoratedSurfaces.delete(surfaceEl);
+      decoratedSurfaces.delete(headerEl);
     }
 
-    if (replaceNativeIcons) {
-      const folderSvg = findProjectFolderIcon(headerEl);
-      if (folderSvg) {
-        folderSvg.setAttribute('data-ptmod-sp-native-icon', 'hidden');
-      }
+    const folderSvg = replaceNativeIcons ? findProjectFolderIcon(headerEl) : null;
+    syncHiddenNativeNodes(headerEl, replaceNativeIcons ? [folderSvg] : []);
+
+    // Reconcile folder icon independently of trailing badges
+    const iconSig = replaceNativeIcons ? (showDot ? dotTone : 'plain') : 'off';
+    const existingSlot = headerEl.querySelector('.ptmod-sp-folder-slot');
+    if (!replaceNativeIcons) {
+      if (existingSlot) existingSlot.remove();
+    } else if (!existingSlot || existingSlot.getAttribute('data-ptmod-sp-icon-sig') !== iconSig) {
+      if (existingSlot) existingSlot.remove();
       const mount = resolveVisibleInsertionPoint(headerEl, folderSvg);
       const slot = el('span', {
         className: `ptmod-sp-icon-slot ptmod-sp-folder-slot${mount.replacedInPlace ? '' : ' ptmod-sp-icon-prepended'}`,
         'data-agy-ext-root': EXT_ROOT_ID,
         'data-ptmod-sp-role': 'project-icon',
+        'data-ptmod-sp-icon-sig': iconSig,
         'aria-hidden': 'true'
       }, buildFolderIconSvg(dotTone, showDot));
-
       mount.parent.insertBefore(slot, mount.before);
     }
 
-    const wrap = el('span', {
-      className: 'ptmod-sp-wrap',
-      'data-agy-ext-root': EXT_ROOT_ID,
-      'data-ptmod-sp-role': 'project-badges'
-    });
+    // Reconcile trailing compact meta independently of folder icon
+    const needsWrap = Boolean((compactProgress.visible && compactProgress.text) || compactGit.visible);
+    const wrapSig = needsWrap
+      ? [
+          compactProgress.visible ? `${compactProgress.tone}:${compactProgress.text}` : '-',
+          compactGit.visible ? `${compactGit.tone}:${compactGit.iconKind}:${compactGit.text}` : '-'
+        ].join('|')
+      : 'off';
+    const existingWrap = headerEl.querySelector('.ptmod-sp-wrap');
+    if (!needsWrap) {
+      if (existingWrap) existingWrap.remove();
+    } else if (!existingWrap || existingWrap.getAttribute('data-ptmod-sp-wrap-sig') !== wrapSig) {
+      if (existingWrap) existingWrap.remove();
+      const wrap = el('span', {
+        className: 'ptmod-sp-wrap',
+        'data-agy-ext-root': EXT_ROOT_ID,
+        'data-ptmod-sp-role': 'project-badges',
+        'data-ptmod-sp-wrap-sig': wrapSig
+      });
 
-    const onEnter = () => {
-      if (activeFloat?.getAttribute('data-ptmod-sp-popover') === 'true') return;
-      mountFloat(surfaceEl, buildProjectFloatContent(hid, proj, false, mappingRevision), false);
-    };
-    const onLeave = () => {
-      if (activeFloat?.getAttribute('data-ptmod-sp-popover') === 'true') return;
-      hoverTimer = setTimeout(closeFloat, 150);
-    };
-    const onClick = () => {
-      mountFloat(
-        surfaceEl,
-        buildProjectFloatContent(hid, proj, true, mappingRevision),
-        true,
-        { kind: 'project', hid, workspaceKey: proj.workspaceKey, mappingRevision: Number.isInteger(mappingRevision) ? mappingRevision : 0 }
-      );
-    };
+      const onEnter = () => {
+        if (activeFloat?.getAttribute('data-ptmod-sp-popover') === 'true') return;
+        const ctx = latestHeaderContext.get(headerEl);
+        if (!ctx) return;
+        mountFloat(ctx.surfaceEl, buildProjectFloatContent(ctx.hid, ctx.proj, false, ctx.mappingRevision), false);
+      };
+      const onLeave = () => {
+        if (activeFloat?.getAttribute('data-ptmod-sp-popover') === 'true') return;
+        hoverTimer = setTimeout(closeFloat, 150);
+      };
+      const onClick = () => {
+        const ctx = latestHeaderContext.get(headerEl);
+        if (!ctx) return;
+        mountFloat(
+          ctx.surfaceEl,
+          buildProjectFloatContent(ctx.hid, ctx.proj, true, ctx.mappingRevision),
+          true,
+          {
+            kind: 'project',
+            hid: ctx.hid,
+            workspaceKey: ctx.proj.workspaceKey,
+            mappingRevision: Number.isInteger(ctx.mappingRevision) ? ctx.mappingRevision : 0
+          }
+        );
+      };
 
-    if (compactProgress.visible && compactProgress.text) {
-      const isLive = proj.headlineStatus === 'running';
-      wrap.appendChild(makeTrigger(
-        { className: 'ptmod-sp-meta-item', tone: compactProgress.tone, isLive, onEnter, onLeave, onClick },
-        compactProgress.text
-      ));
-    }
+      if (compactProgress.visible && compactProgress.text) {
+        wrap.appendChild(makeTrigger(
+          { className: 'ptmod-sp-meta-item', tone: compactProgress.tone, onEnter, onLeave, onClick },
+          compactProgress.text
+        ));
+      }
 
-    if (compactGit.visible) {
-      const gitKids = [buildGitIconSvg(compactGit.iconKind)];
-      if (compactGit.text) gitKids.push(el('span', null, compactGit.text));
-      wrap.appendChild(makeTrigger(
-        { className: 'ptmod-sp-git-item', tone: compactGit.tone, isLive: false, onEnter, onLeave, onClick },
-        ...gitKids
-      ));
-    }
+      if (compactGit.visible) {
+        const gitKids = [buildGitIconSvg(compactGit.iconKind)];
+        if (compactGit.text) gitKids.push(el('span', null, compactGit.text));
+        wrap.appendChild(makeTrigger(
+          { className: 'ptmod-sp-git-item', tone: compactGit.tone, onEnter, onLeave, onClick },
+          ...gitKids
+        ));
+      }
 
-    if (wrap.children.length > 0) {
-      headerEl.appendChild(wrap);
+      if (wrap.children.length > 0) {
+        headerEl.appendChild(wrap);
+      }
     }
   }
 
   function renderConversationRow(rowEl, task, { tintSidebarRows, replaceNativeIcons }) {
-    restoreConversationRow(rowEl);
-    if (!task || !task.effectiveStatus || task.effectiveStatus === 'idle') return;
+    if (!task || !task.effectiveStatus || task.effectiveStatus === 'idle') {
+      restoreConversationRow(rowEl);
+      return;
+    }
 
     const status = task.effectiveStatus;
     const tone = task.badge?.tone || getToneForStatus(status);
     const compactStep = task.compactStep || deriveFallbackCompactStep(task);
     const linkEl = rowEl.querySelector('a[href^="/c/"]');
 
+    latestRowContext.set(rowEl, { task });
     decoratedRows.add(rowEl);
+
     if (tintSidebarRows) {
-      rowEl.setAttribute('data-ptmod-sp-task-status', status);
+      setAttrIfChanged(rowEl, 'data-ptmod-sp-task-status', status);
+    } else {
+      removeAttrIfPresent(rowEl, 'data-ptmod-sp-task-status');
+    }
+
+    // Reconcile native hide markers against current eligible targets so newly protected wrappers unhide immediately
+    if (replaceNativeIcons) {
+      const leadingLinkSvg = linkEl ? findLinkLeadingNativeIcon(linkEl, rowEl) : null;
+      const nativeSpinners = findNativeSpinners(rowEl);
+      syncHiddenNativeNodes(rowEl, [leadingLinkSvg, ...nativeSpinners]);
+    } else {
+      syncHiddenNativeNodes(rowEl, []);
     }
 
     const onEnter = () => {
       if (activeFloat?.getAttribute('data-ptmod-sp-popover') === 'true') return;
-      mountFloat(rowEl, buildTaskFloatContent(task, false), false);
+      const ctx = latestRowContext.get(rowEl);
+      if (!ctx) return;
+      mountFloat(rowEl, buildTaskFloatContent(ctx.task, false), false);
     };
     const onLeave = () => {
       if (activeFloat?.getAttribute('data-ptmod-sp-popover') === 'true') return;
       hoverTimer = setTimeout(closeFloat, 150);
     };
     const onClick = () => {
+      const ctx = latestRowContext.get(rowEl);
+      if (!ctx) return;
       mountFloat(
         rowEl,
-        buildTaskFloatContent(task, true),
+        buildTaskFloatContent(ctx.task, true),
         true,
-        { kind: 'task', conversationId: task.conversationId || task.taskKey, workspaceKey: task.workspaceKey || '' }
+        {
+          kind: 'task',
+          conversationId: ctx.task.conversationId || ctx.task.taskKey,
+          workspaceKey: ctx.task.workspaceKey || ''
+        }
       );
     };
 
-    if (replaceNativeIcons) {
-      const leadingLinkSvg = linkEl ? findLinkLeadingNativeIcon(linkEl, rowEl) : null;
-      if (leadingLinkSvg) {
-        leadingLinkSvg.setAttribute('data-ptmod-sp-native-icon', 'hidden');
-      }
-
-      const nativeSpinners = findNativeSpinners(rowEl);
-      for (const sp of nativeSpinners) sp.setAttribute('data-ptmod-sp-native-icon', 'hidden');
-
-      const hostTarget = linkEl || rowEl;
-      const mount = resolveVisibleInsertionPoint(hostTarget, leadingLinkSvg);
+    // Reconcile leading status icon independently of trailing step text so live 1/4 -> 2/4 updates never restart the running SVG animation
+    const iconSig = replaceNativeIcons ? `${status}|${tone}` : 'off';
+    const existingIcon = rowEl.querySelector('.ptmod-sp-task-icon');
+    if (!replaceNativeIcons) {
+      if (existingIcon) existingIcon.remove();
+    } else if (!existingIcon || existingIcon.parentNode !== rowEl || existingIcon.getAttribute('data-ptmod-sp-icon-sig') !== iconSig) {
+      if (existingIcon) existingIcon.remove();
+      // Mount directly as leading flex child of rowEl (outside a[href^="/c/"] and any hidden wrapper)
+      // so inner link layout / stretched-link overlays can never push the icon over the title text.
       const iconSlot = el('span', {
-        className: `ptmod-sp-icon-slot ptmod-sp-task-icon ptmod-sp-tone-${tone}${mount.replacedInPlace ? '' : ' ptmod-sp-icon-prepended'}`,
+        className: `ptmod-sp-icon-slot ptmod-sp-task-icon ptmod-sp-tone-${tone}`,
         'data-agy-ext-root': EXT_ROOT_ID,
         'data-ptmod-sp-role': 'task-icon',
+        'data-ptmod-sp-icon-sig': iconSig,
         onMouseenter: onEnter,
         onMouseleave: onLeave
       }, buildTaskStatusSvg(status, 14));
 
-      mount.parent.insertBefore(iconSlot, mount.before);
+      rowEl.insertBefore(iconSlot, rowEl.firstChild);
     }
 
-    const wrap = el('span', {
-      className: 'ptmod-sp-row-wrap',
-      'data-agy-ext-root': EXT_ROOT_ID,
-      'data-ptmod-sp-role': 'task-badge'
-    });
+    // Reconcile trailing step/action trigger independently of leading icon
+    const wrapSig = [
+      replaceNativeIcons ? '1' : '0',
+      status,
+      tone,
+      compactStep.visible ? `${compactStep.tone || tone}:${compactStep.text}` : '-'
+    ].join('|');
+    const existingWrap = rowEl.querySelector('.ptmod-sp-row-wrap');
+    if (!existingWrap || existingWrap.parentNode !== rowEl || existingWrap.getAttribute('data-ptmod-sp-wrap-sig') !== wrapSig) {
+      if (existingWrap) existingWrap.remove();
+      const wrap = el('span', {
+        className: 'ptmod-sp-row-wrap',
+        'data-agy-ext-root': EXT_ROOT_ID,
+        'data-ptmod-sp-role': 'task-badge',
+        'data-ptmod-sp-wrap-sig': wrapSig
+      });
 
-    const isLive = Boolean(task.isLive && status === 'running');
-    if (compactStep.visible && compactStep.text) {
-      const kids = [];
-      if (!replaceNativeIcons) kids.push(buildTaskStatusSvg(status, 12));
-      kids.push(compactStep.text);
-      wrap.appendChild(makeTrigger(
-        { className: 'ptmod-sp-step', tone: compactStep.tone || tone, isLive, onEnter, onLeave, onClick },
-        ...kids
-      ));
-    } else if (!replaceNativeIcons) {
-      wrap.appendChild(makeTrigger(
-        { className: 'ptmod-sp-step-icon-only', tone, isLive, onEnter, onLeave, onClick },
-        buildTaskStatusSvg(status, 13)
-      ));
-    } else {
-      wrap.appendChild(makeTrigger(
-        { className: 'ptmod-sp-row-action-dot', tone, isLive: false, onEnter, onLeave, onClick },
-        buildMoreDotsSvg()
-      ));
-    }
+      if (compactStep.visible && compactStep.text) {
+        const kids = [];
+        if (!replaceNativeIcons) kids.push(buildTaskStatusSvg(status, 12));
+        kids.push(compactStep.text);
+        wrap.appendChild(makeTrigger(
+          { className: 'ptmod-sp-step', tone: compactStep.tone || tone, onEnter, onLeave, onClick },
+          ...kids
+        ));
+      } else if (!replaceNativeIcons) {
+        wrap.appendChild(makeTrigger(
+          { className: 'ptmod-sp-step-icon-only', tone, onEnter, onLeave, onClick },
+          buildTaskStatusSvg(status, 13)
+        ));
+      } else {
+        wrap.appendChild(makeTrigger(
+          { className: 'ptmod-sp-row-action-dot', tone, onEnter, onLeave, onClick },
+          buildMoreDotsSvg()
+        ));
+      }
 
-    if (wrap.children.length > 0) {
-      rowEl.appendChild(wrap);
+      if (wrap.children.length > 0) {
+        rowEl.appendChild(wrap);
+      }
     }
   }
 
@@ -1087,8 +1255,8 @@ export function createSidebarRenderer(doc, {
       }
       for (const surface of doc.querySelectorAll('[data-ptmod-sp-project-row]')) {
         if (!activeSurfaces.has(surface)) {
-          surface.removeAttribute('data-ptmod-sp-project-row');
-          surface.removeAttribute('data-ptmod-sp-project-tone');
+          removeAttrIfPresent(surface, 'data-ptmod-sp-project-row');
+          removeAttrIfPresent(surface, 'data-ptmod-sp-project-tone');
           decoratedSurfaces.delete(surface);
         }
       }
@@ -1116,8 +1284,8 @@ export function createSidebarRenderer(doc, {
         }
         for (const s of [...decoratedSurfaces]) {
           if (!doc.body.contains(s)) {
-            s.removeAttribute('data-ptmod-sp-project-row');
-            s.removeAttribute('data-ptmod-sp-project-tone');
+            removeAttrIfPresent(s, 'data-ptmod-sp-project-row');
+            removeAttrIfPresent(s, 'data-ptmod-sp-project-tone');
             decoratedSurfaces.delete(s);
           }
         }
@@ -1164,13 +1332,32 @@ export function createSidebarRenderer(doc, {
     return false;
   }
 
+  function getSidebarRoot() {
+    return doc.querySelector?.(SIDEBAR_ROOT_SELECTOR) || null;
+  }
+
   function isRelevantMutationRecord(r) {
     if (!r) return false;
     if (isOwnedNode(r.target)) return false;
     const added = Array.from(r.addedNodes || []);
     const removed = Array.from(r.removedNodes || []);
+    const nonOwned = [...added, ...removed].filter((n) => !isOwnedNode(n));
     if (added.length > 0 || removed.length > 0) {
-      return [...added, ...removed].some((n) => !isOwnedNode(n));
+      if (nonOwned.length === 0) return false;
+    }
+    const sidebarRoot = getSidebarRoot();
+    if (sidebarRoot) {
+      const targetInSidebar = r.target === sidebarRoot || sidebarRoot.contains?.(r.target);
+      if (!targetInSidebar) {
+        const affectsSidebar = nonOwned.some((n) =>
+          n === sidebarRoot
+          || n.contains?.(sidebarRoot)
+          || decoratedHeaders.has(n)
+          || decoratedRows.has(n)
+          || decoratedSurfaces.has(n)
+        );
+        if (!affectsSidebar) return false;
+      }
     }
     return true;
   }
@@ -1191,15 +1378,14 @@ export function createSidebarRenderer(doc, {
     let scheduled = false;
     observer = new globalObj.MutationObserver((records) => {
       if (disposed || isRendering || !lastSnapshot) return;
-      const recs = Array.from(records || []);
-      for (const rec of recs) {
+      const relevantRecs = Array.from(records || []).filter(isRelevantMutationRecord);
+      if (relevantRecs.length === 0) return;
+      for (const rec of relevantRecs) {
         for (const removed of Array.from(rec?.removedNodes || [])) {
           if (removed && !isOwnedNode(removed)) restoreSubtree(removed);
         }
       }
       if (scheduled) return;
-      const relevant = recs.some(isRelevantMutationRecord);
-      if (!relevant) return;
       scheduled = true;
       setTimeout(() => {
         scheduled = false;
@@ -1229,8 +1415,8 @@ export function createSidebarRenderer(doc, {
       h.removeAttribute?.('data-ptmod-sp-hid');
     }
     for (const s of [...decoratedSurfaces]) {
-      s.removeAttribute?.('data-ptmod-sp-project-row');
-      s.removeAttribute?.('data-ptmod-sp-project-tone');
+      removeAttrIfPresent(s, 'data-ptmod-sp-project-row');
+      removeAttrIfPresent(s, 'data-ptmod-sp-project-tone');
       decoratedSurfaces.delete(s);
     }
     for (const r of [...decoratedRows]) {

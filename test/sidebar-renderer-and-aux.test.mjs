@@ -135,6 +135,10 @@ class MockElement {
     const sel = part.trim();
     if (!sel) return false;
     if (sel === '*') return this.tagName !== '#TEXT';
+    if (sel.startsWith('[') && sel.endsWith(']') && sel.includes('][')) {
+      const attrs = sel.match(/\[[^\]]+\]/g) || [];
+      return attrs.length > 0 && attrs.every((a) => this._matchesSingle(a));
+    }
     if (sel.startsWith('[') && sel.endsWith(']')) {
       const inner = sel.slice(1, -1);
       const eq = inner.indexOf('=');
@@ -199,6 +203,9 @@ class MockDocument {
   }
   querySelectorAll(sel) {
     return [...this.head.querySelectorAll(sel), ...this.body.querySelectorAll(sel)];
+  }
+  querySelector(sel) {
+    return this.querySelectorAll(sel)[0] || null;
   }
   addEventListener(type, fn) {
     const list = this.listeners.get(type) || [];
@@ -560,10 +567,10 @@ test('sidebar-renderer applies color-layered rows, non-destructive SVG icon repl
   assert.equal(h2TrailingSvg.getAttribute('data-ptmod-sp-native-icon'), null);
   assert.equal(h2ActionSvg.getAttribute('data-ptmod-sp-native-icon'), null);
 
-  // Muted Git state renders a single subtle muted dot circle (no branch paths) (F-006)
+  // Muted Git state renders a crisp subtle Lucide git-branch-off outline SVG (opacity 0.38, never a lone dot next to ⋮)
   const h2GitSvg = h2.querySelector('.ptmod-sp-git-item').querySelector('svg');
-  assert.equal(h2GitSvg.querySelectorAll('circle').length, 1);
-  assert.equal(h2GitSvg.querySelectorAll('path').length, 0);
+  assert.equal(h2GitSvg.getAttribute('opacity'), '0.38');
+  assert.ok(h2GitSvg.querySelectorAll('path').length >= 1);
 
   // Borderless compact counters on project headers (no bulky Chinese text capsules inline)
   assert.match(h1.textContent, /2\/3/);
@@ -571,7 +578,8 @@ test('sidebar-renderer applies color-layered rows, non-destructive SVG icon repl
   assert.equal(h1.textContent.includes('完2 差1'), false);
   assert.equal(h1.textContent.includes('GH '), false);
 
-  // Child row 1: status tint, ONLY leading native icon & spinner hidden, trailing link SVG + empty-attr Powertools + management-page + enclosing wrapper stay visible (F-001, F-002)
+  // Child row 1: status tint, ONLY leading native icon & spinner hidden, trailing link SVG + protected nodes stay visible (F-001, F-002)
+  // Custom 14px status SVG mounts directly at leading edge of rowEl (outside linkEl) so it never overlaps text inside Antigravity's a[href^="/c/"]
   assert.equal(row1.getAttribute('data-ptmod-sp-task-status'), 'crashed');
   assert.equal(row1NativeSvg.getAttribute('data-ptmod-sp-native-icon'), 'hidden');
   assert.equal(link1TrailingSvg.getAttribute('data-ptmod-sp-native-icon'), null);
@@ -580,8 +588,11 @@ test('sidebar-renderer applies color-layered rows, non-destructive SVG icon repl
   assert.equal(ptInnerSvg.getAttribute('data-ptmod-sp-native-icon'), null);
   assert.equal(mgmtNode.getAttribute('data-ptmod-sp-native-icon'), null);
   assert.equal(enclosingSpinner.getAttribute('data-ptmod-sp-native-icon'), null);
-  const taskIcon1 = link1.querySelector('.ptmod-sp-task-icon');
+  const taskIcon1 = row1.querySelector('.ptmod-sp-task-icon');
   assert.ok(taskIcon1);
+  assert.equal(taskIcon1.parentNode, row1);
+  assert.equal(row1.firstChild, taskIcon1);
+  assert.equal(link1.contains(taskIcon1), false);
   assert.equal(taskIcon1.querySelector('svg').namespaceURI, 'http://www.w3.org/2000/svg');
   assert.equal(row1.textContent, '调试注入3/7');
 
@@ -590,14 +601,34 @@ test('sidebar-renderer applies color-layered rows, non-destructive SVG icon repl
   assert.equal(dotGridSpinner.getAttribute('data-ptmod-sp-native-icon'), 'hidden');
   assert.equal(row2.textContent, '已完成任务');
 
-  // Child row 3: leading SVG inside hidden spinner wrapper mounts custom 14px status icon OUTSIDE the hidden wrapper directly in link3 (F-003)
+  // Child row 3: leading SVG inside hidden spinner wrapper mounts custom 14px spinning status icon OUTSIDE link3/hidden wrapper directly at row3 leading edge (F-003)
   assert.equal(row3.getAttribute('data-ptmod-sp-task-status'), 'running');
   assert.equal(wrappedSpinner.getAttribute('data-ptmod-sp-native-icon'), 'hidden');
-  const taskIcon3 = link3.querySelector('.ptmod-sp-task-icon');
+  const taskIcon3 = row3.querySelector('.ptmod-sp-task-icon');
   assert.ok(taskIcon3);
-  assert.equal(taskIcon3.parentNode, link3);
+  assert.equal(taskIcon3.parentNode, row3);
+  assert.equal(row3.firstChild, taskIcon3);
   assert.equal(taskIcon3.closest('[data-ptmod-sp-native-icon="hidden"]'), null);
   assert.equal(wrappedSpinner.contains(taskIcon3), false);
+  assert.ok(taskIcon3.querySelector('.ptmod-sp-spin'), 'running icon should use smooth Lucide spinner arc');
+
+  // Idempotent re-render with unchanged snapshot preserves exact DOM node identities so CSS animations never reset/flicker
+  const folderSlotBefore = h1.querySelector('.ptmod-sp-folder-slot');
+  renderer.applySnapshot(baseSnap);
+  assert.strictEqual(h1.querySelector('.ptmod-sp-folder-slot'), folderSlotBefore);
+  assert.strictEqual(row1.querySelector('.ptmod-sp-task-icon'), taskIcon1);
+  assert.strictEqual(row3.querySelector('.ptmod-sp-task-icon'), taskIcon3);
+
+  // F-002: If a previously hidden spinner wrapper acquires a protected descendant, re-render clears its stale hide marker without recreating custom SVG
+  const addedProtected = doc.createElement('span');
+  addedProtected.setAttribute('data-agy-powertools-root', '');
+  wrappedSpinner.appendChild(addedProtected);
+  renderer.applySnapshot(baseSnap);
+  assert.equal(wrappedSpinner.getAttribute('data-ptmod-sp-native-icon'), null);
+  assert.strictEqual(row3.querySelector('.ptmod-sp-task-icon'), taskIcon3);
+  addedProtected.remove();
+  renderer.applySnapshot(baseSnap);
+  assert.equal(wrappedSpinner.getAttribute('data-ptmod-sp-native-icon'), 'hidden');
 
   // Untrusted synthetic click on compact trigger must NOT open popover or send action
   const trigger = h1.querySelector('.ptmod-sp-trigger');
@@ -678,7 +709,7 @@ test('sidebar-renderer applies color-layered rows, non-destructive SVG icon repl
   assert.equal(row1NativeSvg.getAttribute('data-ptmod-sp-native-icon'), null);
   assert.equal(nativeSvgSpinner.getAttribute('data-ptmod-sp-native-icon'), null);
   assert.equal(h1.querySelector('.ptmod-sp-folder-slot'), null);
-  assert.equal(link1.querySelector('.ptmod-sp-task-icon'), null);
+  assert.equal(row1.querySelector('.ptmod-sp-task-icon'), null);
 
   // Toggling showConversationBadges: false restores child rows completely while keeping project headers intact
   renderer.applySnapshot({
@@ -689,7 +720,7 @@ test('sidebar-renderer applies color-layered rows, non-destructive SVG icon repl
   assert.equal(row1.getAttribute('data-ptmod-sp-task-status'), null);
   assert.equal(row1NativeSvg.getAttribute('data-ptmod-sp-native-icon'), null);
   assert.equal(nativeSvgSpinner.getAttribute('data-ptmod-sp-native-icon'), null);
-  assert.equal(link1.querySelector('.ptmod-sp-task-icon'), null);
+  assert.equal(row1.querySelector('.ptmod-sp-task-icon'), null);
 
   // Re-enable all, detach row1 before dispose(), then reattach to prove detached decorated rows are ALSO restored cleanly (F-004)
   renderer.applySnapshot(baseSnap);
@@ -707,6 +738,8 @@ test('sidebar-renderer applies color-layered rows, non-destructive SVG icon repl
   assert.equal(doc.querySelectorAll('[data-ptmod-sp-project-row]').length, 0);
   assert.equal(doc.querySelectorAll('[data-ptmod-sp-project-tone]').length, 0);
   assert.equal(doc.querySelectorAll('[data-ptmod-sp-task-status]').length, 0);
+  assert.equal(doc.querySelectorAll('[data-ptmod-sp-icon-sig]').length, 0);
+  assert.equal(doc.querySelectorAll('[data-ptmod-sp-wrap-sig]').length, 0);
   assert.equal(doc.querySelectorAll('[data-ptmod-sp-hid]').length, 0);
 
   // Verify CDP Isolated-World inline transform of src/sidebar-renderer.js parses and executes cleanly in VM
@@ -727,6 +760,7 @@ test('sidebar-renderer applies color-layered rows, non-destructive SVG icon repl
     Object,
     Array,
     Set,
+    WeakMap,
     decodeURIComponent
   };
   isoSandbox.globalThis = isoSandbox;
@@ -814,6 +848,132 @@ test('sidebar-renderer auto-disposes after heartbeat TTL even with an active Mut
   assert.equal(h1.getAttribute('data-ptmod-sp-hid'), null);
   assert.equal(h1.getAttribute('data-ptmod-sp-project-row'), null);
   assert.equal(row1.getAttribute('data-ptmod-sp-task-status'), null);
+});
+
+test('sidebar-renderer ignores chat-pane mutations outside Sidebar nav and preserves animated DOM nodes across hover mutations', async () => {
+  const doc = new MockDocument();
+  const nav = doc.createElement('nav');
+  nav.setAttribute('role', 'navigation');
+  nav.setAttribute('aria-label', 'Sidebar');
+  const row = doc.createElement('div');
+  row.setAttribute('class', 'agy-sidebar-row');
+  const link = doc.createElement('a');
+  link.setAttribute('href', '/c/c-anim');
+  const title = doc.createElement('span');
+  title.textContent = 'Running Chat';
+  link.appendChild(title);
+  row.appendChild(link);
+  nav.appendChild(row);
+  doc.body.appendChild(nav);
+
+  const chatMain = doc.createElement('main');
+  doc.body.appendChild(chatMain);
+
+  const observers = new Set();
+  doc._notifyMutation = (record) => {
+    for (const obs of observers) {
+      if (obs.active) obs.cb([record]);
+    }
+  };
+  class MockMutationObserver {
+    constructor(cb) { this.cb = cb; this.active = false; }
+    observe() { this.active = true; observers.add(this); }
+    disconnect() { this.active = false; observers.delete(this); }
+  }
+
+  const renderer = createSidebarRenderer(doc, {
+    sendAction: () => {},
+    globalObj: { MutationObserver: MockMutationObserver },
+    heartbeatTtlMs: 60_000
+  });
+
+  try {
+    renderer.applySnapshot({
+      mappingRevision: 1,
+      settings: { showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: true },
+      headersByHid: {},
+      tasksByConversationId: {
+        'c-anim': {
+          conversationId: 'c-anim',
+          workspaceKey: 'd:/p/a',
+          title: 'Running Chat',
+          effectiveStatus: 'running',
+          isLive: true,
+          completedSteps: 1,
+          totalSteps: 4,
+          remainingSteps: 3,
+          compactStep: { visible: true, tone: 'primary', text: '1/4' }
+        }
+      }
+    });
+
+    const initialIcon = row.querySelector('.ptmod-sp-task-icon');
+    const initialSvg = initialIcon.querySelector('svg');
+    assert.ok(initialSvg.getAttribute('class').includes('ptmod-sp-spin'));
+    assert.equal(row.querySelector('.ptmod-sp-step').textContent, '1/4');
+
+    // F-003: Track sidebar reconciliation scans and chat-node traversal during chat-only appends & removals
+    let sidebarScanCount = 0;
+    const origQsa = doc.querySelectorAll.bind(doc);
+    doc.querySelectorAll = (sel) => {
+      if (sel === '.agy-sidebar-row') sidebarScanCount++;
+      return origQsa(sel);
+    };
+    let removedChatTraversed = false;
+    for (let i = 0; i < 4; i++) {
+      const chunk = doc.createElement('p');
+      chunk.textContent = `token-${i}`;
+      const origChunkQsa = chunk.querySelectorAll.bind(chunk);
+      chunk.querySelectorAll = (sel) => {
+        removedChatTraversed = true;
+        return origChunkQsa(sel);
+      };
+      chatMain.appendChild(chunk);
+      if (i % 2 === 1) chunk.remove();
+    }
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(sidebarScanCount, 0, 'chat-pane mutations outside Sidebar nav must schedule zero sidebar repaints');
+    assert.equal(removedChatTraversed, false, 'removed chat nodes outside Sidebar nav must not be traversed for sidebar cleanup');
+
+    // F-001: Live step update 1/4 -> 2/4 updates trailing counter while preserving the exact mounted spinning SVG identity
+    renderer.applySnapshot({
+      mappingRevision: 2,
+      settings: { showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: true },
+      headersByHid: {},
+      tasksByConversationId: {
+        'c-anim': {
+          conversationId: 'c-anim',
+          workspaceKey: 'd:/p/a',
+          title: 'Running Chat',
+          effectiveStatus: 'running',
+          isLive: true,
+          completedSteps: 2,
+          totalSteps: 4,
+          remainingSteps: 2,
+          compactStep: { visible: true, tone: 'primary', text: '2/4' }
+        }
+      }
+    });
+    assert.equal(row.querySelector('.ptmod-sp-step').textContent, '2/4');
+    assert.strictEqual(row.querySelector('.ptmod-sp-task-icon'), initialIcon);
+    assert.strictEqual(row.querySelector('.ptmod-sp-task-icon').querySelector('svg'), initialSvg);
+
+    // Simulate hovering the sidebar row (Antigravity mounting .agy-row-actions) + Powertools beam layer prepended
+    const beamLayer = doc.createElement('div');
+    beamLayer.setAttribute('data-agy-powertools-root', 'sidebar-monitor');
+    row.insertBefore(beamLayer, row.firstChild);
+    const hoverActions = doc.createElement('div');
+    hoverActions.setAttribute('class', 'agy-row-actions');
+    row.appendChild(hoverActions);
+
+    await new Promise((r) => setTimeout(r, 120));
+
+    // Exact same animated SVG node instance must remain untouched (no stutter/restart)
+    assert.strictEqual(row.querySelector('.ptmod-sp-task-icon'), initialIcon);
+    assert.strictEqual(row.querySelector('.ptmod-sp-task-icon').querySelector('svg'), initialSvg);
+  } finally {
+    renderer.dispose();
+  }
 });
 
 test('CDP discovery rejects redirects and non-loopback/unexpected debugger WebSocket URLs (F-002)', async () => {
