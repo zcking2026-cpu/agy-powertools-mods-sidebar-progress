@@ -135,6 +135,21 @@ export function mergeTelemetryAndDiskState({
         });
       }
     }
+    // Pre-collect conversation workspace bindings from every Hub target before merging rows (F-004)
+    for (const conv of tele.conversations || []) {
+      const cid = String(conv?.id || '').trim();
+      if (!cid || !conv.workspaceUri) continue;
+      const decoded = decodeFileUri(conv.workspaceUri);
+      const wsKey = normalizeWorkspaceKey(decoded);
+      if (wsKey) {
+        if (!convToWorkspace[cid]) convToWorkspace[cid] = wsKey;
+        cdpDiscovered.push({
+          workspaceKey: wsKey,
+          workspacePath: decoded,
+          displayName: displayNameFromWorkspacePath(decoded) || wsKey
+        });
+      }
+    }
   }
 
   // Second pass: collect & merge CDP telemetry conversations (preserving active-agent provenance)
@@ -209,10 +224,9 @@ export function mergeTelemetryAndDiskState({
       }
     }
 
-    // F-006: Merge eligible SQLite generation error into matching historical (non-live) Redux rows
+    // F-006: Merge eligible SQLite generation error into matching idle rows (use actual waiting/running signals, not mere view attachment)
     const isLiveNow = Boolean(
-      conv.fromLiveAgent
-      || conv.waiting
+      conv.waiting
       || conv.notFullyIdle
       || conv.hasRunningSubagents
       || conv.status === 2

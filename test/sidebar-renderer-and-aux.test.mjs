@@ -21,6 +21,7 @@ import {
 import { createSidebarRenderer } from '../src/sidebar-renderer.js';
 import { startAuxPaneServer } from '../src/aux-pane-server.mjs';
 import { applyOverrideAction, readOverrides, updateOverrides } from '../src/overrides-store.mjs';
+import { classifyTask } from '../src/status-classifier.mjs';
 import { buildSharedSnapshot } from '../src/view-model.mjs';
 import { mergeTelemetryAndDiskState, startSidecar } from '../src/sidecar-main.mjs';
 
@@ -1068,4 +1069,93 @@ test('active agent reports independently without Redux, multi-Hub preserves live
     const hist = convs.find((c) => c.id === 'conv-hist-err');
     assert.equal(hist.lastGenError, '429 rate limit');
   }
+
+  // 3. F-004 (Hub order with standalone active-agent row lacking workspaceUri + Redux duplicate providing the only workspaceUri)
+  const hubAgentNoUri = {
+    capturedAtMs: 6000,
+    projects: [],
+    headers: [],
+    resolvedHeaders: [],
+    excludedConversationIds: [],
+    conversations: [{
+      id: 'conv-unbound-live',
+      title: 'conv-unbound-live',
+      workspaceUri: '',
+      status: 2,
+      waiting: true,
+      waitingToolName: 'run_command',
+      lastModifiedMs: 0,
+      liveUpdateSteps: [{ title: 'Approve', status: 'in_progress' }],
+      lastGenError: '',
+      fromLiveAgent: true
+    }]
+  };
+  const hubReduxOnlyUri = {
+    capturedAtMs: 6050,
+    projects: [{ projectId: 'p1', name: 'demo', folderUri: 'file:///d:/p/demo' }],
+    headers: [],
+    resolvedHeaders: [],
+    excludedConversationIds: [],
+    conversations: [{
+      id: 'conv-unbound-live',
+      title: 'Deploy Flow',
+      workspaceUri: 'file:///d:/p/demo',
+      status: 1,
+      waiting: false,
+      waitingToolName: '',
+      lastModifiedMs: 5500,
+      liveUpdateSteps: null,
+      lastGenError: '',
+      fromLiveAgent: false
+    }]
+  };
+  for (const order of [[hubAgentNoUri, hubReduxOnlyUri], [hubReduxOnlyUri, hubAgentNoUri]]) {
+    const res = mergeTelemetryAndDiskState({ telemetryList: order });
+    const list = res.nativeConversationsByWorkspace.get('d:/p/demo') || [];
+    assert.equal(list.length, 1);
+    assert.equal(list[0].waiting, true);
+    assert.equal(list[0].fromLiveAgent, true);
+    assert.equal(list[0].title, 'Deploy Flow');
+    assert.equal(list[0].liveStepInfo.totalSteps, 1);
+  }
+
+  // 4. F-006: Viewing an idle conversation via agentStateProvider (fromLiveAgent=true, status=1, waiting=false) MUST NOT suppress SQLite lastGenError
+  const hubViewingIdle = {
+    capturedAtMs: 7000,
+    projects: [{ projectId: 'p1', name: 'demo', folderUri: 'file:///d:/p/demo' }],
+    headers: [],
+    resolvedHeaders: [],
+    excludedConversationIds: [],
+    conversations: [{
+      id: 'conv-idle-viewed',
+      title: 'Viewed Idle Crashed',
+      workspaceUri: 'file:///d:/p/demo',
+      status: 1,
+      terminationReason: null,
+      waiting: false,
+      lastModifiedMs: 3000,
+      liveUpdateSteps: null,
+      lastGenError: '',
+      fromLiveAgent: true
+    }]
+  };
+  const mergedIdleViewed = mergeTelemetryAndDiskState({
+    telemetryList: [hubViewingIdle],
+    hostScanned: {
+      workspaces: [{ workspaceKey: 'd:/p/demo', workspacePath: 'D:\\p\\demo', displayName: 'demo' }],
+      conversationToWorkspace: { 'conv-idle-viewed': 'd:/p/demo' },
+      scannedConversations: [
+        { id: 'conv-idle-viewed', title: 'Viewed Idle Crashed', workspaceKey: 'd:/p/demo', status: 1, lastGenError: 'model crashed 500', lastModifiedMs: 3000 }
+      ]
+    }
+  });
+  const viewedConv = mergedIdleViewed.nativeConversationsByWorkspace.get('d:/p/demo')[0];
+  assert.equal(viewedConv.lastGenError, 'model crashed 500');
+  const classifiedViewed = classifyTask({
+    conversationId: viewedConv.id,
+    title: viewedConv.title,
+    nativeSummary: viewedConv,
+    stepInfo: { scanStatus: 'confirmed_none', hasCompletionEvidence: false, completedSteps: 0, skippedSteps: 0, totalSteps: 0, remainingSteps: 0 }
+  });
+  assert.equal(classifiedViewed.effectiveStatus, 'crashed');
 });
