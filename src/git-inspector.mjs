@@ -95,12 +95,33 @@ export function parsePorcelainV1Z(stdout = '') {
   return { branch, detached, dirtyCount, stagedCount, unstagedCount, untrackedCount };
 }
 
+export function buildLocalOnlyGitCommand(args, baseEnv = process.env) {
+  const isVersionOnly = args.length === 1 && args[0] === '--version';
+  const fullArgs = isVersionOnly
+    ? [...args]
+    : [
+        '--no-optional-locks',
+        '-c', 'core.fsmonitor=false',
+        '-c', 'core.untrackedCache=false',
+        '-c', 'credential.helper=',
+        '-c', 'core.hooksPath=',
+        ...args
+      ];
+  const env = {
+    ...baseEnv,
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_ALLOW_PROTOCOL: '',
+    GIT_SSH_COMMAND: 'false',
+    GIT_TERMINAL_PROMPT: '0',
+    GCM_INTERACTIVE: 'never'
+  };
+  return { args: fullArgs, env, isVersionOnly };
+}
+
 function defaultExecGit(gitBin, timeoutMs, baseEnv) {
   return (cwd, args) => new Promise((resolve) => {
-    const isVersionOnly = args.length === 1 && args[0] === '--version';
-    const fullArgs = isVersionOnly
-      ? args
-      : ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', ...args];
+    const { args: fullArgs, env, isVersionOnly } = buildLocalOnlyGitCommand(args, baseEnv);
 
     execFile(gitBin, fullArgs, {
       cwd: isVersionOnly ? undefined : cwd,
@@ -109,13 +130,7 @@ function defaultExecGit(gitBin, timeoutMs, baseEnv) {
       timeout: timeoutMs,
       maxBuffer: MAX_BUFFER,
       encoding: 'utf8',
-      env: {
-        ...baseEnv,
-        GIT_OPTIONAL_LOCKS: '0',
-        GIT_NO_LAZY_FETCH: '1',
-        GIT_TERMINAL_PROMPT: '0',
-        GCM_INTERACTIVE: 'never'
-      }
+      env
     }, (err, stdout, stderr) => {
       if (err) {
         resolve({

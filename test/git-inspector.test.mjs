@@ -5,8 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { DatabaseSync } from 'node:sqlite';
+
 import {
   MIN_GIT_VERSION,
+  buildLocalOnlyGitCommand,
   parseGitVersion,
   parseGitHubHost,
   parsePorcelainV1Z,
@@ -16,7 +19,7 @@ import {
   scanLocalHostWorkspaces,
   collectAllWorkspaces
 } from '../src/workspace-inventory.mjs';
-import { createEmptyState } from '../src/store.mjs';
+import { createEmptyOverrides } from '../src/overrides-store.mjs';
 
 function makeTempDir(prefix = 'sp-git-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -274,11 +277,11 @@ test('workspace-inventory scans local metadata for existing dirs and merges all 
     );
 
     const scanned = scanLocalHostWorkspaces(fakeAppData);
-    assert.equal(scanned.length, 1);
-    assert.equal(scanned[0].displayName, 'proj-alpha');
+    assert.equal(scanned.workspaces.length, 1);
+    assert.equal(scanned.workspaces[0].displayName, 'proj-alpha');
 
-    const state = createEmptyState(1000);
-    state.registeredWorkspaces['d:/tmp/reg'] = {
+    const overrides = createEmptyOverrides(1000);
+    overrides.registeredWorkspaces['d:/tmp/reg'] = {
       workspaceKey: 'd:/tmp/reg',
       workspacePath: regDir,
       displayName: 'proj-beta',
@@ -287,12 +290,73 @@ test('workspace-inventory scans local metadata for existing dirs and merges all 
     };
 
     const merged = collectAllWorkspaces({
-      state,
-      hostScanned: scanned,
+      overrides,
+      hostScanned: scanned.workspaces,
       cdpDiscovered: [{ workspacePath: existingDir, displayName: 'proj-alpha' }]
     });
     assert.equal(merged.size, 2);
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('local-only git runner blocks network protocols and repo-configured fsmonitor/hooksPath helpers', async () => {
+  const cmdSpec = buildLocalOnlyGitCommand(['status', '--porcelain=v1'], process.env);
+  assert.equal(cmdSpec.env.GIT_ALLOW_PROTOCOL, '');
+  assert.equal(cmdSpec.env.GIT_SSH_COMMAND, 'false');
+  assert.equal(cmdSpec.env.GIT_NO_LAZY_FETCH, '1');
+  assert.equal(cmdSpec.env.GIT_OPTIONAL_LOCKS, '0');
+  assert.ok(cmdSpec.args.includes('core.fsmonitor=false'));
+  assert.ok(cmdSpec.args.includes('credential.helper='));
+  assert.ok(cmdSpec.args.includes('core.hooksPath='));
+
+  const tmp = makeTempDir('sp-git-safe-');
+  try {
+    const { repoDir } = setupRepoWithRemote(tmp);
+    gitSync(repoDir, ['remote', 'set-url', 'origin', 'https://github.com/acme/safe.git']);
+    const helperMarker = path.join(tmp, 'fsmonitor-ran.txt');
+    const maliciousHelper = `node -e "require('fs').writeFileSync(${JSON.stringify(helperMarker)}, 'ran')"`;
+    gitSync(repoDir, ['config', 'core.fsmonitor', maliciousHelper]);
+
+    const inspector = createGitInspector({ ttlMs: 0 });
+    const res = await inspector.inspect(repoDir, { force: true });
+    assert.equal(res.state, 'synced');
+    assert.equal(fs.existsSync(helperMarker), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('scanLocalHostWorkspaces discovers projects from WAL conversations/*.db without annotations and with zero host writes', () => {
+  const tmp = makeTempDir('sp-inv-db-');
+  let writerDb = null;
+  try {
+    const wsDir = path.join(tmp, 'db-discovered-proj');
+    fs.mkdirSync(wsDir, { recursive: true });
+    const fakeAppData = path.join(tmp, 'antigravity');
+    const convDir = path.join(fakeAppData, 'conversations');
+    fs.mkdirSync(convDir, { recursive: true });
+
+    const dbPath = path.join(convDir, 'conv-db-1.db');
+    writerDb = new DatabaseSync(dbPath);
+    writerDb.exec('PRAGMA journal_mode = WAL;');
+    writerDb.exec('CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);');
+    const uriBuf = Buffer.from(`file:///${wsDir.replace(/\\/g, '/')}`, 'utf8');
+    // Minimal length-delimited field 1 wrapping uriBuf
+    const tagLen = (num, buf) => Buffer.concat([Buffer.from([(num << 3) | 2, buf.length]), buf]);
+    writerDb.prepare('INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)').run('main', tagLen(1, tagLen(1, uriBuf)));
+
+    const beforeFiles = fs.readdirSync(convDir).sort();
+    const scanned = scanLocalHostWorkspaces(fakeAppData);
+    const afterFiles = fs.readdirSync(convDir).sort();
+
+    assert.deepEqual(afterFiles, beforeFiles);
+    assert.equal(scanned.workspaces.length, 1);
+    assert.equal(scanned.workspaces[0].displayName, 'db-discovered-proj');
+    assert.ok(scanned.conversationToWorkspace['conv-db-1']);
+    assert.equal(scanned.scannedConversations.length, 1);
+  } finally {
+    try { writerDb?.close(); } catch {}
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
