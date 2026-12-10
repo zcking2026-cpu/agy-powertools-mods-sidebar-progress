@@ -1158,4 +1158,50 @@ test('active agent reports independently without Redux, multi-Hub preserves live
     stepInfo: { scanStatus: 'confirmed_none', hasCompletionEvidence: false, completedSteps: 0, skippedSteps: 0, totalSteps: 0, remainingSteps: 0 }
   });
   assert.equal(classifiedViewed.effectiveStatus, 'crashed');
+
+  // 5. F-006 recovery: idle viewed conversation WITH liveUpdateSteps checklist AND newer successful transcript reply MUST NOT revive old SQLite error
+  const hubRecoveredWithChecklist = {
+    capturedAtMs: 8000,
+    projects: [{ projectId: 'p1', name: 'demo', folderUri: 'file:///d:/p/demo' }],
+    headers: [],
+    resolvedHeaders: [],
+    excludedConversationIds: [],
+    conversations: [{
+      id: 'conv-recovered-viewed',
+      title: 'Recovered With Checklist',
+      workspaceUri: 'file:///d:/p/demo',
+      status: 1,
+      terminationReason: null,
+      waiting: false,
+      lastModifiedMs: 5000,
+      liveUpdateSteps: [{ title: 'Done 1', status: 'done' }, { title: 'Done 2', status: 'done' }],
+      lastGenError: '',
+      fromLiveAgent: true
+    }]
+  };
+  const fakeStepReader = {
+    readConversationSteps: (cid) => (cid === 'conv-recovered-viewed'
+      ? { scanStatus: 'found', hasCompletionEvidence: true, lastTranscriptMs: 5000, trailingError: { hasError: false, message: '' } }
+      : { scanStatus: 'missing' })
+  };
+  const mergedRecovered = mergeTelemetryAndDiskState({
+    telemetryList: [hubRecoveredWithChecklist],
+    stepReader: fakeStepReader,
+    hostScanned: {
+      workspaces: [{ workspaceKey: 'd:/p/demo', workspacePath: 'D:\\p\\demo', displayName: 'demo' }],
+      conversationToWorkspace: { 'conv-recovered-viewed': 'd:/p/demo' },
+      scannedConversations: [
+        { id: 'conv-recovered-viewed', title: 'Recovered With Checklist', workspaceKey: 'd:/p/demo', status: 1, lastGenError: 'old 500 error', lastModifiedMs: 3000 }
+      ]
+    }
+  });
+  const recoveredConv = mergedRecovered.nativeConversationsByWorkspace.get('d:/p/demo')[0];
+  assert.equal(recoveredConv.lastGenError, '');
+  const classifiedRecovered = classifyTask({
+    conversationId: recoveredConv.id,
+    title: recoveredConv.title,
+    nativeSummary: recoveredConv,
+    stepInfo: recoveredConv.liveStepInfo
+  });
+  assert.equal(classifiedRecovered.effectiveStatus, 'completed');
 });

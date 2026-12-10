@@ -236,8 +236,9 @@ export function mergeTelemetryAndDiskState({
     if (!isLiveNow && !conv.lastGenError && !TERMINATION_COMPLETE_REASONS.has(conv.terminationReason)) {
       const diskConv = diskConvById.get(conv.id);
       if (diskConv?.lastGenError) {
+        const txOutcome = stepRes || (stepReader ? stepReader.readConversationSteps(conv.id) : null);
         const newerSuccess = Boolean(
-          stepRes?.hasCompletionEvidence && (stepRes.lastTranscriptMs || 0) > (diskConv.lastModifiedMs || 0)
+          txOutcome?.hasCompletionEvidence && (txOutcome.lastTranscriptMs || 0) > (diskConv.lastModifiedMs || 0)
         );
         if (!newerSuccess) {
           conv.lastGenError = diskConv.lastGenError;
