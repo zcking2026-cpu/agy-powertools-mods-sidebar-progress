@@ -1,5 +1,7 @@
 # Sidebar Progress & GitHub Sync Implementation Plan
 
+> **SUPERSEDED:** This V1 Hook/MCP implementation plan has been superseded by [docs/superpowers/plans/2026-12-10-v2-internal-state-cutover.md](./2026-12-10-v2-internal-state-cutover.md) (V2 pure internal-state-driven Sidecar-only architecture). Retained for historical context only.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended when subagents are available) or superpowers:executing-plans (native inline execution) to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build `agy-powertools-mods-sidebar-progress`, an Antigravity 2.0 companion plugin that enforces conversation-model progress updates with 4-layer failure/crash/Stop-omission safeguards and displays per-project internal task counts (`完X 差Y`), detailed task statuses (`completed`, `in_progress`, `interrupted`, `crashed`, `needs_condition`, `unconfirmed`, `paused`), and local read-only GitHub sync badges in the native left sidebar and official Aux Pane.

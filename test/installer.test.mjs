@@ -12,41 +12,49 @@ function makeTempDir(prefix = 'sp-inst-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test('source manifests conform to Antigravity 2.0 and agy-powertools companion plugin constraints', () => {
+test('source manifests are strictly V2 Sidecar-only with zero Hook/MCP/rules files', () => {
   const pluginJsonPath = path.resolve('plugin.json');
   const pluginRaw = fs.readFileSync(pluginJsonPath, 'utf8');
   assert.ok(Buffer.byteLength(pluginRaw, 'utf8') <= 32 * 1024);
   const plugin = JSON.parse(pluginRaw);
   assert.equal(plugin.name, PLUGIN_ID);
   assert.match(plugin.name, /^agy-powertools-mods-[a-z0-9][a-z0-9-]{0,47}$/);
+  assert.equal(plugin.suggestedPrompts, undefined);
 
-  const hooks = JSON.parse(fs.readFileSync(path.resolve('hooks.json'), 'utf8'));
-  const group = hooks['sidebar-progress-hooks'];
-  assert.ok(Array.isArray(group.PreInvocation));
-  assert.ok(Array.isArray(group.Stop));
-  assert.ok(Array.isArray(group.PostToolUse));
-  assert.ok(group.PostToolUse[0].matcher);
-  assert.ok(Array.isArray(group.PostToolUse[0].hooks));
-
-  const mcp = JSON.parse(fs.readFileSync(path.resolve('mcp_config.json'), 'utf8'));
-  assert.equal(mcp.mcpServers['sidebar-progress'].tools.sidebar_progress_update.eager, true);
-  assert.equal(mcp.mcpServers['sidebar-progress'].tools.sidebar_progress_get.eager, true);
+  // Legacy V1 manifests and rules must be absent
+  for (const forbidden of [
+    'hooks.json',
+    'mcp_config.json',
+    'rules/AGENTS.md',
+    'src/hook-handler.mjs',
+    'src/mcp-server.mjs',
+    'src/command-classifier.mjs',
+    'src/reconciler.mjs',
+    'src/transcript-fallback.mjs',
+    'src/store.mjs',
+    'src/domain-actions.mjs'
+  ]) {
+    assert.equal(fs.existsSync(path.resolve(forbidden)), false, `${forbidden} must be removed in V2`);
+  }
 
   const sidecar = JSON.parse(fs.readFileSync(path.resolve('sidecars/progress-monitor/sidecar.json'), 'utf8'));
   assert.equal(sidecar.has_web_ui, true);
   assert.equal(sidecar.ui_config.views[0].entrypoint, 'SIDECAR_UI_ENTRYPOINT_AUX_PANE');
-
-  const rules = fs.readFileSync(path.resolve('rules/AGENTS.md'), 'utf8');
-  assert.match(rules, /sidebar_progress_update/);
-  assert.match(rules, /needs_condition/);
-  assert.match(rules, /crashed/);
 });
 
-test('installPlugin handles spaces & Chinese home paths, preserves plugin_data and sibling agy-powertools, and uninstallPlugin respects --keep-data', () => {
+test('installPlugin upgrades V1 -> V2 cleanly, removes legacy hooks/mcp/rules, preserves plugin_data and agy-powertools', () => {
   const tmp = makeTempDir();
   const fakeHome = path.join(tmp, '用户 目录 with space');
+  const installDir = path.join(fakeHome, '.gemini', 'config', 'plugins', PLUGIN_ID);
   const powertoolsDir = path.join(fakeHome, '.gemini', 'config', 'plugins', 'agy-powertools');
   const dataDir = path.join(fakeHome, '.gemini', 'antigravity', 'plugin_data', PLUGIN_ID);
+
+  // Seed simulated legacy V1 installation
+  fs.mkdirSync(path.join(installDir, 'rules'), { recursive: true });
+  fs.writeFileSync(path.join(installDir, 'hooks.json'), '{"legacy":true}\n', 'utf8');
+  fs.writeFileSync(path.join(installDir, 'mcp_config.json'), '{"legacy":true}\n', 'utf8');
+  fs.writeFileSync(path.join(installDir, 'rules', 'AGENTS.md'), '# legacy\n', 'utf8');
+
   fs.mkdirSync(powertoolsDir, { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
   fs.writeFileSync(path.join(powertoolsDir, 'sentinel.txt'), 'untouched', 'utf8');
@@ -59,21 +67,29 @@ test('installPlugin handles spaces & Chinese home paths, preserves plugin_data a
       nodeExec: process.execPath
     });
     assert.equal(res.ok, true);
+    assert.equal(res.removedLegacyManifests, true);
 
-    const installedHooks = JSON.parse(fs.readFileSync(path.join(res.installDir, 'hooks.json'), 'utf8'));
-    const preCmd = installedHooks['sidebar-progress-hooks'].PreInvocation[0].command;
-    assert.ok(preCmd.includes('hook-handler.mjs'));
-    assert.ok(preCmd.includes('"'));
+    // Legacy manifests completely removed from installed directory
+    assert.equal(fs.existsSync(path.join(res.installDir, 'hooks.json')), false);
+    assert.equal(fs.existsSync(path.join(res.installDir, 'mcp_config.json')), false);
+    assert.equal(fs.existsSync(path.join(res.installDir, 'rules')), false);
 
-    const installedMcp = JSON.parse(fs.readFileSync(path.join(res.installDir, 'mcp_config.json'), 'utf8'));
-    assert.equal(installedMcp.mcpServers['sidebar-progress'].command, process.execPath);
-    assert.equal(fs.existsSync(installedMcp.mcpServers['sidebar-progress'].args[0]), true);
-
+    // Sidecar manifest rewritten with resolved absolute Node + sidecar-main.mjs path
     const installedSidecar = JSON.parse(fs.readFileSync(path.join(res.installDir, 'sidecars', 'progress-monitor', 'sidecar.json'), 'utf8'));
     assert.equal(installedSidecar.command, process.execPath);
     assert.equal(fs.existsSync(installedSidecar.args[0]), true);
+    assert.ok(installedSidecar.args[0].endsWith('sidecar-main.mjs'));
 
-    // Sibling agy-powertools and pre-existing plugin_data preserved
+    // Re-install over clean V2 directory reports removedLegacyManifests: false
+    const res2 = installPlugin({
+      sourceDir: path.resolve('.'),
+      targetHome: fakeHome,
+      nodeExec: process.execPath
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.removedLegacyManifests, false);
+
+    // Sibling agy-powertools and pre-existing plugin_data/state.json preserved for one-way migration
     assert.equal(fs.readFileSync(path.join(powertoolsDir, 'sentinel.txt'), 'utf8'), 'untouched');
     assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8')).keep, true);
 
