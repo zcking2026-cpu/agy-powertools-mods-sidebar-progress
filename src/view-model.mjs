@@ -1,29 +1,13 @@
 import { displayNameFromWorkspacePath } from './paths.mjs';
-
-const STATUS_PRIORITY = Object.freeze({
-  crashed: 100,
-  needs_condition: 90,
-  interrupted: 80,
-  unconfirmed: 70,
-  running: 60,
-  running_continuation: 60,
-  awaiting_continuation: 55,
-  in_progress: 50,
-  paused: 40,
-  completed: 20,
-  idle: 0
-});
+import { aggregateProject, classifyTask, statusRank } from './status-classifier.mjs';
 
 const STATUS_META = Object.freeze({
   crashed: { icon: '✕', tone: 'error', label: '异常退出' },
   needs_condition: { icon: '⏳', tone: 'condition', label: '待条件' },
   interrupted: { icon: '⏸', tone: 'warning', label: '中断' },
-  unconfirmed: { icon: '⚠', tone: 'warning', label: '待核对' },
   running: { icon: '●', tone: 'primary', label: '运行中' },
-  running_continuation: { icon: '●', tone: 'primary', label: '补记运行中' },
-  awaiting_continuation: { icon: '⟳', tone: 'warning', label: '补记中' },
-  in_progress: { icon: '◐', tone: 'primary', label: '进行中' },
-  paused: { icon: '⏸', tone: 'muted', label: '已暂停' },
+  paused: { icon: '◐', tone: 'muted', label: '已暂停' },
+  unknown: { icon: '？', tone: 'muted', label: '待确认' },
   completed: { icon: '✓', tone: 'success', label: '已完成' },
   idle: { icon: '', tone: 'muted', label: '空闲' }
 });
@@ -32,58 +16,15 @@ export function getStatusMeta(status) {
   return STATUS_META[status] || STATUS_META.idle;
 }
 
-export function buildTaskView(task, activeTurn = null) {
-  const override = task.manualOverride || null;
-  const savedStatus = override ? override.status : (task.status || 'idle');
-  const completedSteps = override && Number.isInteger(override.completedSteps) ? override.completedSteps : (task.completedSteps || 0);
-  const totalSteps = override && Number.isInteger(override.totalSteps) ? override.totalSteps : (task.totalSteps || 0);
-  const conditionNote = override?.conditionNote || task.conditionNote || '';
-  const livePhase = activeTurn?.phase || null;
-
-  let effectiveStatus = savedStatus;
-  if (livePhase === 'awaiting_continuation') {
-    effectiveStatus = 'awaiting_continuation';
-  } else if (livePhase === 'running' || livePhase === 'running_continuation') {
-    effectiveStatus = 'running';
-  }
-
-  const remainingSteps = totalSteps > 0 ? Math.max(0, totalSteps - completedSteps) : 0;
-
-  return {
-    taskKey: task.taskKey,
-    conversationId: task.conversationId || '',
-    title: task.title || task.taskKey,
-    archived: Boolean(task.archived),
-    savedStatus,
-    liveOverlay: livePhase,
-    effectiveStatus,
-    completedSteps,
-    totalSteps,
-    remainingSteps,
-    currentStepIndex: task.currentStepIndex || 0,
-    currentStepTitle: task.currentStepTitle || '',
-    conditionNote,
-    nextAction: task.nextAction || '',
-    steps: Array.isArray(task.steps) ? task.steps : [],
-    source: task.source || 'mcp',
-    inferred: Boolean(task.inferred),
-    failureReason: task.failureReason || '',
-    failureDetail: task.failureDetail || '',
-    lastTouchedFiles: Array.isArray(task.lastTouchedFiles) ? task.lastTouchedFiles : [],
-    hasManualOverride: Boolean(override),
-    updatedAtMs: task.updatedAtMs || 0
-  };
-}
-
-export function formatTaskBadge(taskView) {
-  const status = taskView?.effectiveStatus || 'idle';
+export function formatTaskBadge(task) {
+  const status = task?.effectiveStatus || 'idle';
   if (status === 'idle') {
     return { visible: false, tone: 'muted', icon: '', text: '' };
   }
   const meta = getStatusMeta(status);
-  const c = taskView.completedSteps || 0;
-  const t = taskView.totalSteps || 0;
-  const rem = t > 0 ? Math.max(0, t - c) : 0;
+  const c = task.completedSteps || 0;
+  const t = task.totalSteps || 0;
+  const rem = Number.isInteger(task.remainingSteps) ? task.remainingSteps : (t > 0 ? Math.max(0, t - c) : 0);
   const stepFrac = t > 0 ? `${c}/${t}` : '';
 
   let text = meta.icon;
@@ -95,119 +36,52 @@ export function formatTaskBadge(taskView) {
     text = stepFrac ? `⏳ 待条件 ${stepFrac}` : '⏳ 待条件';
   } else if (status === 'interrupted') {
     text = stepFrac ? `⏸ ${stepFrac} 剩${rem}` : '⏸ 中断';
-  } else if (status === 'unconfirmed') {
-    text = stepFrac ? `⚠ ${stepFrac}` : '⚠ 待核对';
-  } else if (status === 'running' || status === 'running_continuation') {
+  } else if (status === 'running') {
     text = stepFrac ? `● ${stepFrac}` : '● 运行中';
-  } else if (status === 'awaiting_continuation') {
-    text = '⟳ 补记中';
-  } else if (status === 'in_progress') {
-    text = stepFrac ? `◐ ${stepFrac}` : '◐ 进行中';
   } else if (status === 'paused') {
-    text = stepFrac ? `⏸ ${stepFrac}` : '⏸ 暂停';
+    text = stepFrac ? `◐ ${stepFrac}` : '◐ 暂停';
+  } else if (status === 'unknown') {
+    text = stepFrac ? `？ ${stepFrac}` : '？';
   }
 
   return { visible: true, tone: meta.tone, icon: meta.icon, text };
 }
 
-export function aggregateProjectTasks(project, activeTurnsForProject = []) {
-  const turnsByTaskKey = new Map();
-  for (const turn of activeTurnsForProject) {
-    if (!turn) continue;
-    const key = turn.taskKey || turn.conversationId;
-    if (key) turnsByTaskKey.set(key, turn);
-  }
+export function formatProjectBadge(agg) {
+  if (!agg) return { visible: false, tone: 'muted', icon: '', text: '' };
 
-  const taskViews = [];
-  const rawTasks = project?.tasks && typeof project.tasks === 'object' ? Object.values(project.tasks) : [];
-  for (const task of rawTasks) {
-    const turn = turnsByTaskKey.get(task.taskKey) || (task.conversationId ? turnsByTaskKey.get(task.conversationId) : null);
-    taskViews.push(buildTaskView(task, turn));
-  }
-
-  // Synthesize overlay-only live entry for an active turn whose task has not yet been persisted
-  for (const turn of activeTurnsForProject) {
-    if (!turn) continue;
-    const key = turn.taskKey || turn.conversationId;
-    if (!taskViews.some((tv) => tv.taskKey === key || (turn.conversationId && tv.conversationId === turn.conversationId))) {
-      taskViews.push(buildTaskView({
-        taskKey: key,
-        conversationId: turn.conversationId || '',
-        title: turn.conversationId || key,
-        archived: false,
-        status: 'idle',
-        completedSteps: 0,
-        totalSteps: 0,
-        updatedAtMs: turn.lastActivityAtMs || turn.startedAtMs || 0
-      }, turn));
-    }
-  }
-
-  const activeTasks = taskViews.filter((tv) => !tv.archived);
-  const trackedTasks = activeTasks.filter((tv) => tv.effectiveStatus !== 'idle');
-
-  let completedTaskCount = 0;
-  let remainingTaskCount = 0;
-  const unfinishedTasks = [];
-  let headlineStatus = 'idle';
-  let bestPriority = -1;
-
-  for (const tv of trackedTasks) {
-    if (tv.effectiveStatus === 'completed') {
-      completedTaskCount += 1;
-    } else {
-      remainingTaskCount += 1;
-      unfinishedTasks.push(tv);
-    }
-    const prio = STATUS_PRIORITY[tv.effectiveStatus] ?? 0;
-    if (prio > bestPriority) {
-      bestPriority = prio;
-      headlineStatus = tv.effectiveStatus;
-    }
-  }
-
-  // Sort unfinished tasks by severity descending, then updatedAt descending
-  unfinishedTasks.sort((a, b) => {
-    const diff = (STATUS_PRIORITY[b.effectiveStatus] ?? 0) - (STATUS_PRIORITY[a.effectiveStatus] ?? 0);
-    return diff !== 0 ? diff : (b.updatedAtMs - a.updatedAtMs);
-  });
-
-  const activeSingleTask = remainingTaskCount === 1 ? unfinishedTasks[0] : null;
-
-  return {
-    completedTaskCount,
-    remainingTaskCount,
-    totalTaskCount: trackedTasks.length,
-    headlineStatus,
-    activeSingleTask,
-    unfinishedTasks,
-    taskViews: taskViews.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0))
-  };
-}
-
-export function formatProjectBadge(agg, projectManualOverride = null) {
-  if (projectManualOverride?.status === 'completed') {
-    const total = Math.max(agg.totalTaskCount, agg.completedTaskCount);
-    const label = total > 0 ? `✓ 完${total}` : '✓ 完成';
+  if (agg.projectOverrideActive && agg.projectOverride?.status === 'completed') {
+    const label = agg.totalVisibleTasks > 0 ? `✓ 完${agg.totalVisibleTasks}` : '✓ 完成';
     return { visible: true, tone: 'success', icon: '✓', text: label };
   }
 
-  if (projectManualOverride && projectManualOverride.status && projectManualOverride.status !== 'idle') {
-    const meta = getStatusMeta(projectManualOverride.status);
-    const countPart = agg.totalTaskCount > 0 ? ` 完${agg.completedTaskCount} 差${agg.remainingTaskCount}` : ` ${meta.label}`;
+  if (agg.projectOverrideActive && agg.projectOverride?.status && agg.projectOverride.status !== 'idle') {
+    const meta = getStatusMeta(agg.projectOverride.status);
+    const countPart = agg.totalVisibleTasks > 0
+      ? ` 完${agg.completedTaskCount} 差${agg.remainingTaskCount}`
+      : ` ${meta.label}`;
     return { visible: true, tone: meta.tone, icon: meta.icon, text: `${meta.icon}${countPart}` };
   }
 
-  if (agg.totalTaskCount === 0 || agg.headlineStatus === 'idle') {
+  if (agg.totalVisibleTasks === 0 || agg.headlineStatus === 'idle') {
     return { visible: false, tone: 'muted', icon: '', text: '' };
   }
 
   const meta = getStatusMeta(agg.headlineStatus);
-  if (agg.remainingTaskCount === 0 && agg.completedTaskCount > 0) {
+  if (agg.remainingTaskCount === 0 && agg.unknownTaskCount === 0 && agg.completedTaskCount > 0) {
     return { visible: true, tone: 'success', icon: '✓', text: `✓ 完${agg.completedTaskCount}` };
   }
 
-  const single = agg.activeSingleTask;
+  if (agg.remainingTaskCount === 0 && agg.unknownTaskCount > 0) {
+    return {
+      visible: true,
+      tone: 'muted',
+      icon: '？',
+      text: `？ 完${agg.completedTaskCount} 未确${agg.unknownTaskCount}`
+    };
+  }
+
+  const single = agg.singleRemainingTask;
   if (single && single.totalSteps > 0) {
     return {
       visible: true,
@@ -250,42 +124,64 @@ export function defaultLoadingGitStatus() {
   };
 }
 
-export function buildSharedSnapshot({ state, discoveredWorkspaces = new Map(), gitByWorkspaceKey = new Map(), cdpStatus = { connected: false } }) {
+export function buildSharedSnapshot({
+  overrides = {},
+  discoveredWorkspaces = new Map(),
+  nativeConversationsByWorkspace = new Map(),
+  stepInfoByConversationId = new Map(),
+  gitByWorkspaceKey = new Map(),
+  cdpStatus = { connected: false }
+}) {
   const allKeys = new Set();
-  for (const key of Object.keys(state?.projects || {})) allKeys.add(key);
-  for (const key of Object.keys(state?.registeredWorkspaces || {})) allKeys.add(key);
   for (const key of discoveredWorkspaces.keys()) allKeys.add(key);
-
-  const turnsByWorkspace = new Map();
-  for (const turn of Object.values(state?.activeTurns || {})) {
-    if (!turn?.workspaceKey) continue;
-    if (!turnsByWorkspace.has(turn.workspaceKey)) turnsByWorkspace.set(turn.workspaceKey, []);
-    turnsByWorkspace.get(turn.workspaceKey).push(turn);
-  }
+  for (const key of nativeConversationsByWorkspace.keys()) allKeys.add(key);
+  for (const key of Object.keys(overrides?.registeredWorkspaces || {})) allKeys.add(key);
+  for (const key of Object.keys(overrides?.projectOverrides || {})) allKeys.add(key);
+  for (const key of Object.keys(overrides?.ignoredWorkspaces || {})) allKeys.add(key);
 
   const projects = [];
   const tasksByConversationId = {};
 
   for (const workspaceKey of allKeys) {
-    const stored = state?.projects?.[workspaceKey] || null;
-    const reg = state?.registeredWorkspaces?.[workspaceKey] || null;
+    const reg = overrides?.registeredWorkspaces?.[workspaceKey] || null;
     const disc = discoveredWorkspaces.get(workspaceKey) || null;
-    const workspacePath = stored?.workspacePath || reg?.workspacePath || disc?.workspacePath || workspaceKey;
-    const displayName = stored?.displayName || reg?.displayName || disc?.displayName || displayNameFromWorkspacePath(workspacePath);
-    const activeTurns = turnsByWorkspace.get(workspaceKey) || [];
+    const workspacePath = disc?.workspacePath || reg?.workspacePath || workspaceKey;
+    const displayName = disc?.displayName || reg?.displayName || displayNameFromWorkspacePath(workspacePath) || workspaceKey;
+    const ignored = Boolean(overrides?.ignoredWorkspaces?.[workspaceKey]);
 
-    const agg = aggregateProjectTasks(stored, activeTurns);
-    const hasLiveTurn = activeTurns.some((t) => t.phase === 'running' || t.phase === 'running_continuation' || t.phase === 'awaiting_continuation');
-    const effectiveHeadline = hasLiveTurn
-      ? agg.headlineStatus
-      : (stored?.manualOverride?.status || agg.headlineStatus);
-    const progressBadge = formatProjectBadge(agg, hasLiveTurn ? null : stored?.manualOverride);
+    const rawConvs = nativeConversationsByWorkspace.get(workspaceKey) || [];
+    const classifiedTasks = rawConvs.map((conv) => {
+      const cid = String(conv.id || conv.conversationId || '');
+      const stepInfo = conv.liveStepInfo || stepInfoByConversationId.get(cid) || null;
+      const taskOverride = overrides?.taskOverrides?.[cid] || null;
+      const archived = Boolean(overrides?.archivedTasks?.[cid] || conv.archived);
+      return classifyTask({
+        conversationId: cid,
+        title: conv.title || cid,
+        nativeSummary: conv,
+        stepInfo,
+        taskOverride,
+        archived
+      });
+    });
+
+    const projectOverride = overrides?.projectOverrides?.[workspaceKey] || null;
+    const agg = aggregateProject({
+      workspaceKey,
+      workspacePath,
+      displayName,
+      tasks: classifiedTasks,
+      projectOverride,
+      ignored
+    });
+
+    const progressBadge = formatProjectBadge(agg);
     const git = gitByWorkspaceKey.get(workspaceKey) || defaultLoadingGitStatus();
 
-    const taskViewsWithBadges = agg.taskViews.map((tv) => {
+    const tasksWithBadges = agg.tasks.map((tv) => {
       const badge = formatTaskBadge(tv);
       const entry = { ...tv, badge, workspaceKey, workspacePath, projectDisplayName: displayName };
-      if (tv.conversationId && !tv.archived && !stored?.ignored) {
+      if (tv.conversationId && !tv.archived && !ignored) {
         tasksByConversationId[tv.conversationId] = entry;
       }
       return entry;
@@ -295,33 +191,39 @@ export function buildSharedSnapshot({ state, discoveredWorkspaces = new Map(), g
       workspaceKey,
       workspacePath,
       displayName,
-      revision: stored?.revision || 0,
-      ignored: Boolean(stored?.ignored),
-      hasManualOverride: Boolean(stored?.manualOverride),
-      manualOverride: stored?.manualOverride || null,
+      ignored,
+      hasManualOverride: agg.projectOverrideActive,
+      manualOverride: agg.projectOverride,
+      projectOverrideSuspendedReason: agg.projectOverrideSuspendedReason,
+      totalVisibleTasks: agg.totalVisibleTasks,
       completedTaskCount: agg.completedTaskCount,
       remainingTaskCount: agg.remainingTaskCount,
-      totalTaskCount: agg.totalTaskCount,
-      headlineStatus: effectiveHeadline,
+      unknownTaskCount: agg.unknownTaskCount,
+      headlineStatus: agg.headlineStatus,
       progressBadge,
       git,
-      tasks: taskViewsWithBadges,
-      recentDiagnostics: stored?.recentDiagnostics || [],
-      updatedAtMs: stored?.updatedAtMs || reg?.addedAtMs || 0
+      tasks: tasksWithBadges,
+      updatedAtMs: agg.updatedAtMs || reg?.addedAtMs || 0
     });
   }
 
   projects.sort((a, b) => {
     if (a.ignored !== b.ignored) return a.ignored ? 1 : -1;
-    const prioDiff = (STATUS_PRIORITY[b.headlineStatus] ?? 0) - (STATUS_PRIORITY[a.headlineStatus] ?? 0);
-    if (prioDiff !== 0) return prioDiff;
+    const diff = statusRank(b.headlineStatus) - statusRank(a.headlineStatus);
+    if (diff !== 0) return diff;
     return (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
   });
+
+  const noCdpNotice = cdpStatus?.connected
+    ? ''
+    : '当前未连接 Antigravity 调试端口（CDP）：自动发现已覆盖含本地会话记录的项目；从未发起对话的空项目可点击上方“+ 添加本地项目目录”纳入监控。';
 
   return {
     generatedAtMs: Date.now(),
     cdpStatus,
-    settings: state?.settings || {},
+    capabilities: cdpStatus?.capabilities || null,
+    noCdpNotice,
+    settings: overrides?.settings || {},
     projects,
     tasksByConversationId
   };

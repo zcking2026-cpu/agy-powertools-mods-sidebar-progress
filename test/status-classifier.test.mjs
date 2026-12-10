@@ -1,0 +1,220 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  TASK_STATUS_PRIORITY,
+  TERMINATION_CANCEL_REASON,
+  TERMINATION_COMPLETE_REASONS,
+  TERMINATION_CRASH_REASONS,
+  aggregateProject,
+  classifyTask
+} from '../src/status-classifier.mjs';
+import {
+  buildSharedSnapshot,
+  formatProjectBadge,
+  formatTaskBadge
+} from '../src/view-model.mjs';
+
+test('classifyTask maps live waiting -> needs_condition and live running -> running', () => {
+  assert.ok(TASK_STATUS_PRIORITY.indexOf('crashed') < TASK_STATUS_PRIORITY.indexOf('needs_condition'));
+  assert.ok(TERMINATION_CRASH_REASONS.has(1));
+  assert.equal(TERMINATION_CANCEL_REASON, 2);
+  assert.ok(TERMINATION_COMPLETE_REASONS.has(4));
+
+  const waiting = classifyTask({
+    conversationId: 'c1',
+    title: '支付回调',
+    nativeSummary: { status: 2, waiting: true, waitingToolName: 'run_command', lastModifiedMs: 2000 },
+    stepInfo: { scanStatus: 'found', completedSteps: 2, skippedSteps: 0, totalSteps: 5, remainingSteps: 3, currentStepIndex: 3, currentStepTitle: '沙箱签名' }
+  });
+  assert.equal(waiting.effectiveStatus, 'needs_condition');
+  assert.equal(waiting.isLive, true);
+  assert.match(waiting.conditionNote, /run_command/);
+  assert.equal(formatTaskBadge(waiting).text, '⏳ 待条件 2/5');
+
+  const running = classifyTask({
+    conversationId: 'c2',
+    title: '构建模块',
+    nativeSummary: { status: 4, waiting: false, lastModifiedMs: 3000 },
+    stepInfo: { scanStatus: 'found', completedSteps: 1, skippedSteps: 0, totalSteps: 5, remainingSteps: 4, currentStepIndex: 2, currentStepTitle: '写单测' }
+  });
+  assert.equal(running.effectiveStatus, 'running');
+  assert.equal(running.isLive, true);
+  assert.equal(formatTaskBadge(running).text, '● 1/5');
+
+  const runningNoSteps = classifyTask({
+    conversationId: 'c3',
+    title: '自由任务',
+    nativeSummary: { status: 1, notFullyIdle: true, lastModifiedMs: 3000 },
+    stepInfo: { scanStatus: 'confirmed_none', completedSteps: 0, skippedSteps: 0, totalSteps: 0, remainingSteps: 0 }
+  });
+  assert.equal(runningNoSteps.effectiveStatus, 'running');
+  assert.equal(formatTaskBadge(runningNoSteps).text, '● 运行中');
+});
+
+test('classifyTask maps crashed, interrupted, completed, and unknown totally', () => {
+  // Crash by terminationReason
+  const crashReason = classifyTask({
+    conversationId: 'c-err-1',
+    nativeSummary: { status: 1, terminationReason: 3, lastModifiedMs: 4000 },
+    stepInfo: { scanStatus: 'found', completedSteps: 3, skippedSteps: 0, totalSteps: 7, remainingSteps: 4, currentStepIndex: 4, currentStepTitle: '调试注入' }
+  });
+  assert.equal(crashReason.effectiveStatus, 'crashed');
+  assert.equal(formatTaskBadge(crashReason).text, '✕ 异常 3/7');
+
+  // Crash by failed step or trailing error
+  const crashStep = classifyTask({
+    conversationId: 'c-err-2',
+    nativeSummary: { status: 1, lastModifiedMs: 4000 },
+    stepInfo: { scanStatus: 'found', completedSteps: 1, skippedSteps: 0, totalSteps: 3, remainingSteps: 2, hasFailedStep: true, currentStepIndex: 2, currentStepTitle: '编译失败' }
+  });
+  assert.equal(crashStep.effectiveStatus, 'crashed');
+
+  const crashTail = classifyTask({
+    conversationId: 'c-err-3',
+    nativeSummary: { status: 1, lastModifiedMs: 4000 },
+    stepInfo: { scanStatus: 'confirmed_none', completedSteps: 0, skippedSteps: 0, totalSteps: 0, remainingSteps: 0, trailingError: { hasError: true, message: 'API 503' } }
+  });
+  assert.equal(crashTail.effectiveStatus, 'crashed');
+  assert.equal(formatTaskBadge(crashTail).text, '✕ 异常');
+
+  // Interrupted by cancel reason OR idle unfinished steps
+  const cancelTask = classifyTask({
+    conversationId: 'c-int-1',
+    nativeSummary: { status: 1, terminationReason: 2, lastModifiedMs: 4000 },
+    stepInfo: { scanStatus: 'confirmed_none', completedSteps: 0, skippedSteps: 0, totalSteps: 0, remainingSteps: 0 }
+  });
+  assert.equal(cancelTask.effectiveStatus, 'interrupted');
+  assert.equal(formatTaskBadge(cancelTask).text, '⏸ 中断');
+
+  const partialSteps = classifyTask({
+    conversationId: 'c-int-2',
+    nativeSummary: { status: 1, terminationReason: 4, lastModifiedMs: 4000 },
+    stepInfo: { scanStatus: 'found', completedSteps: 1, skippedSteps: 0, totalSteps: 5, remainingSteps: 4, currentStepIndex: 2, currentStepTitle: '第二步' }
+  });
+  assert.equal(partialSteps.effectiveStatus, 'interrupted');
+  assert.equal(formatTaskBadge(partialSteps).text, '⏸ 1/5 剩4');
+
+  // Completed with all done (or done+skipped == total)
+  const doneSteps = classifyTask({
+    conversationId: 'c-done-1',
+    nativeSummary: { status: 1, terminationReason: 4, lastModifiedMs: 4000 },
+    stepInfo: { scanStatus: 'found', completedSteps: 4, skippedSteps: 1, totalSteps: 5, remainingSteps: 0 }
+  });
+  assert.equal(doneSteps.effectiveStatus, 'completed');
+  assert.equal(formatTaskBadge(doneSteps).text, '✓');
+
+  // Completed with no checklist + normal termination
+  const doneNoSteps = classifyTask({
+    conversationId: 'c-done-2',
+    nativeSummary: { status: 1, terminationReason: 8, lastModifiedMs: 4000 },
+    stepInfo: { scanStatus: 'confirmed_none', completedSteps: 0, skippedSteps: 0, totalSteps: 0, remainingSteps: 0 }
+  });
+  assert.equal(doneNoSteps.effectiveStatus, 'completed');
+
+  // Unknown when budget_exhausted and no cached steps + no termination proof (NEVER counted as completed!)
+  const unknownTask = classifyTask({
+    conversationId: 'c-unk-1',
+    nativeSummary: { status: 1, lastModifiedMs: 4000 },
+    stepInfo: { scanStatus: 'budget_exhausted', completedSteps: 0, skippedSteps: 0, totalSteps: 0, remainingSteps: 0 }
+  });
+  assert.equal(unknownTask.effectiveStatus, 'unknown');
+  assert.equal(formatTaskBadge(unknownTask).text, '？');
+});
+
+test('stale task and project completed overrides suspend automatically on newer activity or active error/running', () => {
+  // Task override completed set at t=1000, new activity at t=2000 -> override suspended, native interrupted shines through
+  const suspendedTask = classifyTask({
+    conversationId: 'c-ov-1',
+    nativeSummary: { status: 1, terminationReason: 2, lastModifiedMs: 2000 },
+    stepInfo: { scanStatus: 'found', completedSteps: 2, skippedSteps: 0, totalSteps: 5, remainingSteps: 3 },
+    taskOverride: { status: 'completed', completedSteps: 5, totalSteps: 5, setAtMs: 1000 }
+  });
+  assert.equal(suspendedTask.effectiveStatus, 'interrupted');
+  assert.equal(suspendedTask.overrideSuspended, true);
+
+  // Manual needs_condition persists when no newer activity supersedes
+  const activeCond = classifyTask({
+    conversationId: 'c-ov-2',
+    nativeSummary: { status: 1, terminationReason: 4, lastModifiedMs: 1000 },
+    stepInfo: { scanStatus: 'found', completedSteps: 2, skippedSteps: 0, totalSteps: 5, remainingSteps: 3 },
+    taskOverride: { status: 'needs_condition', completedSteps: 2, totalSteps: 5, conditionNote: '缺测试账号', setAtMs: 1500 }
+  });
+  assert.equal(activeCond.effectiveStatus, 'needs_condition');
+  assert.equal(activeCond.conditionNote, '缺测试账号');
+
+  // Project-level completed override set at t=1000 suspends when child has newer lastModifiedMs=3000 or is crashed/running
+  const agg = aggregateProject({
+    workspaceKey: 'd:/p/demo',
+    workspacePath: 'd:\\p\\demo',
+    displayName: 'demo',
+    tasks: [suspendedTask],
+    projectOverride: { status: 'completed', setAtMs: 1000 }
+  });
+  assert.equal(agg.projectOverrideActive, false);
+  assert.ok(agg.projectOverrideSuspendedReason);
+  assert.equal(agg.remainingTaskCount, 1);
+  assert.equal(agg.completedTaskCount, 0);
+});
+
+test('aggregateProject preserves completed+remaining+unknown===total and formats badges accurately', () => {
+  const tDone1 = classifyTask({ conversationId: 'd1', nativeSummary: { status: 1, terminationReason: 4, lastModifiedMs: 100 }, stepInfo: { scanStatus: 'confirmed_none', completedSteps: 0, skippedSteps: 0, totalSteps: 0, remainingSteps: 0 } });
+  const tDone2 = classifyTask({ conversationId: 'd2', nativeSummary: { status: 1, terminationReason: 4, lastModifiedMs: 100 }, stepInfo: { scanStatus: 'confirmed_none', completedSteps: 0, skippedSteps: 0, totalSteps: 0, remainingSteps: 0 } });
+  const tCrashed = classifyTask({
+    conversationId: 'c1',
+    nativeSummary: { status: 1, terminationReason: 1, lastModifiedMs: 200 },
+    stepInfo: { scanStatus: 'found', completedSteps: 3, skippedSteps: 0, totalSteps: 7, remainingSteps: 4, currentStepIndex: 4, currentStepTitle: '注入调试' }
+  });
+  const tArchived = classifyTask({ conversationId: 'arch1', archived: true, nativeSummary: { status: 1, terminationReason: 1, lastModifiedMs: 50 }, stepInfo: { scanStatus: 'confirmed_none', completedSteps: 0, skippedSteps: 0, totalSteps: 0, remainingSteps: 0 } });
+
+  // Case 1: 2 done + 1 crashed (3/7) + 1 archived -> ✕ 完2 差1 · 3/7
+  const agg1 = aggregateProject({
+    workspaceKey: 'd:/p/a',
+    workspacePath: 'd:\\p\\a',
+    displayName: 'a',
+    tasks: [tDone1, tDone2, tCrashed, tArchived]
+  });
+  assert.equal(agg1.completedTaskCount, 2);
+  assert.equal(agg1.remainingTaskCount, 1);
+  assert.equal(agg1.unknownTaskCount, 0);
+  assert.equal(agg1.completedTaskCount + agg1.remainingTaskCount + agg1.unknownTaskCount, agg1.totalVisibleTasks);
+  assert.equal(agg1.headlineStatus, 'crashed');
+  assert.equal(formatProjectBadge(agg1).text, '✕ 完2 差1 · 3/7');
+
+  // Case 2: 1 done + 1 needs_condition + 1 interrupted -> ⏳ 完1 差2
+  const tCond = classifyTask({ conversationId: 'cond1', nativeSummary: { status: 2, waiting: true, lastModifiedMs: 300 }, stepInfo: { scanStatus: 'found', completedSteps: 2, skippedSteps: 0, totalSteps: 5, remainingSteps: 3 } });
+  const tInt = classifyTask({ conversationId: 'int1', nativeSummary: { status: 1, terminationReason: 2, lastModifiedMs: 250 }, stepInfo: { scanStatus: 'found', completedSteps: 1, skippedSteps: 0, totalSteps: 4, remainingSteps: 3 } });
+  const agg2 = aggregateProject({ workspaceKey: 'd:/p/b', workspacePath: 'd:\\p\\b', displayName: 'b', tasks: [tDone1, tCond, tInt] });
+  assert.equal(agg2.headlineStatus, 'needs_condition');
+  assert.equal(formatProjectBadge(agg2).text, '⏳ 完1 差2');
+
+  // Case 3: all 2 done -> ✓ 完2
+  const agg3 = aggregateProject({ workspaceKey: 'd:/p/c', workspacePath: 'd:\\p\\c', displayName: 'c', tasks: [tDone1, tDone2] });
+  assert.equal(formatProjectBadge(agg3).text, '✓ 完2');
+
+  // Case 4: 1 done + 1 unknown -> unknown NOT counted as completed!
+  const tUnk = classifyTask({ conversationId: 'u1', nativeSummary: { status: 1, lastModifiedMs: 100 }, stepInfo: { scanStatus: 'budget_exhausted', completedSteps: 0, skippedSteps: 0, totalSteps: 0, remainingSteps: 0 } });
+  const agg4 = aggregateProject({ workspaceKey: 'd:/p/d', workspacePath: 'd:\\p\\d', displayName: 'd', tasks: [tDone1, tUnk] });
+  assert.equal(agg4.completedTaskCount, 1);
+  assert.equal(agg4.remainingTaskCount, 0);
+  assert.equal(agg4.unknownTaskCount, 1);
+  assert.equal(agg4.completedTaskCount + agg4.remainingTaskCount + agg4.unknownTaskCount, agg4.totalVisibleTasks);
+  assert.equal(formatProjectBadge(agg4).text, '？ 完1 未确1');
+
+  // Case 5: idle project (0 tasks) -> empty badge
+  const agg5 = aggregateProject({ workspaceKey: 'd:/p/e', workspacePath: 'd:\\p\\e', displayName: 'e', tasks: [] });
+  assert.equal(formatProjectBadge(agg5).text, '');
+
+  // Shared snapshot integration check
+  const snap = buildSharedSnapshot({
+    overrides: { settings: { showConversationBadges: true }, projectOverrides: {}, taskOverrides: {}, ignoredWorkspaces: {}, archivedTasks: {} },
+    discoveredWorkspaces: new Map([['d:/p/a', { workspaceKey: 'd:/p/a', workspacePath: 'd:\\p\\a', displayName: 'a' }]]),
+    nativeConversationsByWorkspace: new Map([['d:/p/a', [{ id: 'c1', title: '调试', status: 1, terminationReason: 1, lastModifiedMs: 200 }]]]),
+    stepInfoByConversationId: new Map([['c1', { scanStatus: 'found', completedSteps: 3, skippedSteps: 0, totalSteps: 7, remainingSteps: 4, currentStepIndex: 4, currentStepTitle: '注入调试' }]]),
+    gitByWorkspaceKey: new Map(),
+    cdpStatus: { connected: false }
+  });
+  assert.equal(snap.projects.length, 1);
+  assert.equal(snap.projects[0].progressBadge.text, '✕ 完0 差1 · 3/7');
+  assert.ok(snap.noCdpNotice);
+});
