@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
+  UNBOUND_WORKSPACE_KEY,
   decodeFileUri,
   displayNameFromWorkspacePath,
   getAntigravityDataDir,
@@ -61,12 +62,20 @@ function mergeConversationRecords(existing, candidate) {
       : existing;
   }
 
+  const realSummaryKey = summarySrc.workspaceKey && summarySrc.workspaceKey !== UNBOUND_WORKSPACE_KEY ? summarySrc.workspaceKey : '';
+  const realFallbackKey = fallbackSrc.workspaceKey && fallbackSrc.workspaceKey !== UNBOUND_WORKSPACE_KEY ? fallbackSrc.workspaceKey : '';
+  const resolvedWorkspaceKey = realSummaryKey || realFallbackKey || summarySrc.workspaceKey || fallbackSrc.workspaceKey || '';
+  const resolvedWorkspacePath = resolvedWorkspaceKey === UNBOUND_WORKSPACE_KEY
+    ? ''
+    : (summarySrc.workspacePath || fallbackSrc.workspacePath || '');
+
   return {
     ...summarySrc,
     title: (summarySrc.title && summarySrc.title !== summarySrc.id) ? summarySrc.title : (fallbackSrc.title || summarySrc.id),
     projectId: summarySrc.projectId || fallbackSrc.projectId || '',
     workspaceUri: summarySrc.workspaceUri || fallbackSrc.workspaceUri || '',
-    workspaceKey: summarySrc.workspaceKey || fallbackSrc.workspaceKey || '',
+    workspaceKey: resolvedWorkspaceKey,
+    workspacePath: resolvedWorkspacePath,
     status: liveSrc.status,
     terminationReason: liveSrc.terminationReason ?? fallbackSrc.terminationReason ?? null,
     waiting: Boolean(liveSrc.waiting),
@@ -88,7 +97,12 @@ export function mergeTelemetryAndDiskState({
   onScheduleDeepScan = null
 } = {}) {
   const cdpDiscovered = [];
-  const convToWorkspace = { ...(hostScanned.conversationToWorkspace || {}) };
+  const convToWorkspace = {};
+  for (const [cid, wsKey] of Object.entries(hostScanned.conversationToWorkspace || {})) {
+    if (cid && wsKey && wsKey !== UNBOUND_WORKSPACE_KEY) {
+      convToWorkspace[cid] = wsKey;
+    }
+  }
   const mergedConvsById = new Map();
   const excludedIds = new Set();
 
@@ -104,7 +118,7 @@ export function mergeTelemetryAndDiskState({
     }
     const headerByHid = new Map();
     for (const hdr of tele.resolvedHeaders || []) {
-      if (hdr?.workspaceKey && hdr?.workspacePath) {
+      if (hdr?.workspaceKey && hdr.workspaceKey !== UNBOUND_WORKSPACE_KEY && hdr?.workspacePath) {
         headerByHid.set(hdr.hid, hdr);
         cdpDiscovered.push({
           workspaceKey: hdr.workspaceKey,
@@ -115,7 +129,7 @@ export function mergeTelemetryAndDiskState({
     }
     for (const rawHdr of tele.headers || []) {
       const resolved = headerByHid.get(rawHdr?.hid);
-      if (resolved?.workspaceKey && Array.isArray(rawHdr.childConversationIds)) {
+      if (resolved?.workspaceKey && resolved.workspaceKey !== UNBOUND_WORKSPACE_KEY && Array.isArray(rawHdr.childConversationIds)) {
         for (const childId of rawHdr.childConversationIds) {
           if (childId && !convToWorkspace[childId]) {
             convToWorkspace[childId] = resolved.workspaceKey;
@@ -157,26 +171,32 @@ export function mergeTelemetryAndDiskState({
     for (const conv of tele.conversations || []) {
       const cid = String(conv?.id || '').trim();
       if (!cid || excludedIds.has(cid) || /autocommit/i.test(cid)) continue;
-      let wsKey = '';
+      let realWsKey = '';
       if (conv.workspaceUri) {
         const decoded = decodeFileUri(conv.workspaceUri);
-        wsKey = normalizeWorkspaceKey(decoded);
-        if (wsKey) {
+        const k = normalizeWorkspaceKey(decoded);
+        if (k && k !== UNBOUND_WORKSPACE_KEY) {
+          realWsKey = k;
           cdpDiscovered.push({
-            workspaceKey: wsKey,
+            workspaceKey: k,
             workspacePath: decoded,
-            displayName: displayNameFromWorkspacePath(decoded) || wsKey
+            displayName: displayNameFromWorkspacePath(decoded) || k
           });
         }
       }
-      if (!wsKey) wsKey = convToWorkspace[cid] || '';
-      if (!wsKey) continue;
-      convToWorkspace[cid] = wsKey;
+      if (!realWsKey && convToWorkspace[cid] && convToWorkspace[cid] !== UNBOUND_WORKSPACE_KEY) {
+        realWsKey = convToWorkspace[cid];
+      }
+      const wsKey = realWsKey || UNBOUND_WORKSPACE_KEY;
+      if (realWsKey) {
+        convToWorkspace[cid] = realWsKey;
+      }
 
       const liveStepInfo = buildLiveStepInfo(conv.liveUpdateSteps, conv.lastModifiedMs || tele.capturedAtMs);
       const candidate = {
         ...conv,
         workspaceKey: wsKey,
+        ...(wsKey === UNBOUND_WORKSPACE_KEY ? { workspacePath: '' } : {}),
         ...(liveStepInfo ? { liveStepInfo } : {})
       };
       mergedConvsById.set(cid, mergeConversationRecords(mergedConvsById.get(cid), candidate));
@@ -187,15 +207,19 @@ export function mergeTelemetryAndDiskState({
   for (const conv of hostScanned.scannedConversations || []) {
     const cid = String(conv?.id || '').trim();
     if (!cid || excludedIds.has(cid) || /autocommit/i.test(cid) || mergedConvsById.has(cid)) continue;
-    const wsKey = conv.workspaceKey || convToWorkspace[cid] || '';
-    if (!wsKey) continue;
-    mergedConvsById.set(cid, { ...conv, workspaceKey: wsKey });
+    const realWsKey = (conv.workspaceKey && conv.workspaceKey !== UNBOUND_WORKSPACE_KEY ? conv.workspaceKey : '')
+      || (convToWorkspace[cid] && convToWorkspace[cid] !== UNBOUND_WORKSPACE_KEY ? convToWorkspace[cid] : '');
+    if (realWsKey) {
+      mergedConvsById.set(cid, { ...conv, workspaceKey: realWsKey });
+    } else if (conv.workspaceKey === UNBOUND_WORKSPACE_KEY) {
+      mergedConvsById.set(cid, { ...conv, workspaceKey: UNBOUND_WORKSPACE_KEY, workspacePath: '' });
+    }
   }
 
   // 3. Supplement annotation-only conversations that have brain/<cid> artifacts (respecting excludedIds)
   if (stepReader) {
     for (const [cid, wsKey] of Object.entries(hostScanned.conversationToWorkspace || {})) {
-      if (!cid || !wsKey || excludedIds.has(cid) || /autocommit/i.test(cid) || mergedConvsById.has(cid)) continue;
+      if (!cid || !wsKey || wsKey === UNBOUND_WORKSPACE_KEY || excludedIds.has(cid) || /autocommit/i.test(cid) || mergedConvsById.has(cid)) continue;
       const probe = stepReader.readConversationSteps(cid);
       if (probe.scanStatus !== 'missing') {
         mergedConvsById.set(cid, {
@@ -211,8 +235,10 @@ export function mergeTelemetryAndDiskState({
   }
 
   const discoveredWorkspaces = collectAllWorkspaces({ overrides, cdpDiscovered, hostScanned });
+  discoveredWorkspaces.delete(UNBOUND_WORKSPACE_KEY);
   const nativeConversationsByWorkspace = new Map();
   const stepInfoByConversationId = new Map();
+  const conversationLookupById = new Map();
 
   for (const conv of mergedConvsById.values()) {
     let stepRes = null;
@@ -249,13 +275,26 @@ export function mergeTelemetryAndDiskState({
     const list = nativeConversationsByWorkspace.get(conv.workspaceKey) || [];
     list.push(conv);
     nativeConversationsByWorkspace.set(conv.workspaceKey, list);
+
+    const resolvedWsPath = conv.workspaceKey === UNBOUND_WORKSPACE_KEY
+      ? ''
+      : (discoveredWorkspaces.get(conv.workspaceKey)?.workspacePath
+        || overrides?.registeredWorkspaces?.[conv.workspaceKey]?.workspacePath
+        || conv.workspacePath
+        || conv.workspaceKey);
+    conversationLookupById.set(conv.id, {
+      workspaceKey: conv.workspaceKey,
+      workspacePath: resolvedWsPath,
+      projectId: String(conv.projectId || '')
+    });
   }
 
   return {
     discoveredWorkspaces,
     nativeConversationsByWorkspace,
     stepInfoByConversationId,
-    convToWorkspace
+    convToWorkspace,
+    conversationLookupById
   };
 }
 
@@ -325,15 +364,23 @@ export async function startSidecar(opts = {}) {
 
   async function refreshGit(targetWorkspacePath = '', force = false) {
     try {
-      if (targetWorkspacePath) {
-        await gitInspector.inspect(targetWorkspacePath, { force: true });
+      const trimmedTarget = String(targetWorkspacePath || '').trim();
+      if (trimmedTarget === UNBOUND_WORKSPACE_KEY) {
+        return { ok: false, code: 'INVALID_WORKSPACE', message: 'Cannot refresh git for unbound conversations' };
+      }
+      if (trimmedTarget) {
+        await gitInspector.inspect(trimmedTarget, { force: true });
         await safePushNow('git_single');
         return { ok: true };
       }
       const overrides = readOverrides(dataDir, readOverridesOpts);
       const { discoveredWorkspaces } = buildAggregatedState(overrides);
-      const paths = [...discoveredWorkspaces.values()].map((w) => w.workspacePath);
-      for (const key of discoveredWorkspaces.keys()) knownWorkspaceKeys.add(key);
+      const paths = [...discoveredWorkspaces.values()]
+        .filter((w) => w.workspaceKey !== UNBOUND_WORKSPACE_KEY && w.workspacePath && w.workspacePath !== UNBOUND_WORKSPACE_KEY)
+        .map((w) => w.workspacePath);
+      for (const key of discoveredWorkspaces.keys()) {
+        if (key !== UNBOUND_WORKSPACE_KEY) knownWorkspaceKeys.add(key);
+      }
       await gitInspector.inspectMany(paths, { force });
       await safePushNow('git_batch');
       return { ok: true, count: paths.length };
@@ -349,8 +396,12 @@ export async function startSidecar(opts = {}) {
 
   async function handleAction(action) {
     if (action?.type === 'refresh_git') {
+      const targetWs = String(action.workspacePath || action.workspaceKey || '').trim();
+      if (targetWs === UNBOUND_WORKSPACE_KEY) {
+        return { ok: false, code: 'INVALID_WORKSPACE', message: 'Cannot refresh git for unbound conversations' };
+      }
       try {
-        return await refreshGit(action.workspacePath || '', true);
+        return await refreshGit(targetWs, true);
       } catch (err) {
         appendDiagnostic({ code: 'refresh_git_action_error', detail: err?.message || String(err) }, dataDir);
         return { ok: false, code: err?.code || 'GIT_REFRESH_ERROR', message: err?.message || 'Failed to refresh git' };
@@ -392,13 +443,15 @@ export async function startSidecar(opts = {}) {
     resolveWorkspaceForConversation: (cid) => {
       try {
         const overrides = readOverrides(dataDir, readOverridesOpts);
-        const { convToWorkspace, discoveredWorkspaces } = buildAggregatedState(overrides);
-        const key = convToWorkspace[cid];
-        if (!key) return null;
-        const wsPath = discoveredWorkspaces.get(key)?.workspacePath
-          || overrides.registeredWorkspaces?.[key]?.workspacePath
-          || key;
-        return { workspaceKey: key, workspacePath: wsPath };
+        const { conversationLookupById, discoveredWorkspaces } = buildAggregatedState(overrides);
+        const hit = conversationLookupById.get(cid);
+        if (hit) return hit;
+        const fallbackKey = hostScanned.conversationToWorkspace?.[cid];
+        if (!fallbackKey || fallbackKey === UNBOUND_WORKSPACE_KEY) return null;
+        const wsPath = discoveredWorkspaces.get(fallbackKey)?.workspacePath
+          || overrides.registeredWorkspaces?.[fallbackKey]?.workspacePath
+          || fallbackKey;
+        return { workspaceKey: fallbackKey, workspacePath: wsPath, projectId: '' };
       } catch (err) {
         appendDiagnostic({ code: 'cdp_resolve_conv_error', detail: err?.message || String(err) }, dataDir);
         return null;

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  UNBOUND_WORKSPACE_KEY,
   decodeFileUri,
   displayNameFromWorkspacePath,
   getAntigravityDataDir,
@@ -184,20 +185,32 @@ export function createHostWorkspaceScanner(appDataDir = getAntigravityDataDir(),
         }
 
         for (const [cid, entry] of dbIndex.entries()) {
-          if (!entry.ok || !entry.workspacePath) continue;
-          const key = registerDir(entry.workspacePath, 'host_db');
-          if (!key) continue;
-          conversationToWorkspace[cid] = key;
-          scannedConversations.push({
-            id: cid,
-            title: cid,
-            workspaceKey: key,
-            workspacePath: found.get(key)?.workspacePath || entry.workspacePath,
-            status: 1,
-            hasHistory: Boolean(entry.hasSteps),
-            lastGenError: entry.lastGenError || '',
-            lastModifiedMs: entry.updatedAtMs || 0
-          });
+          if (!entry.ok) continue;
+          const key = entry.workspacePath ? registerDir(entry.workspacePath, 'host_db') : '';
+          if (key) {
+            conversationToWorkspace[cid] = key;
+            scannedConversations.push({
+              id: cid,
+              title: cid,
+              workspaceKey: key,
+              workspacePath: found.get(key)?.workspacePath || entry.workspacePath,
+              status: 1,
+              hasHistory: Boolean(entry.hasSteps),
+              lastGenError: entry.lastGenError || '',
+              lastModifiedMs: entry.updatedAtMs || 0
+            });
+          } else if (entry.hasSteps || entry.lastGenError || entry.updatedAtMs > 0) {
+            scannedConversations.push({
+              id: cid,
+              title: cid,
+              workspaceKey: UNBOUND_WORKSPACE_KEY,
+              workspacePath: '',
+              status: 1,
+              hasHistory: Boolean(entry.hasSteps),
+              lastGenError: entry.lastGenError || '',
+              lastModifiedMs: entry.updatedAtMs || 0
+            });
+          }
         }
       } else {
         dbIndex.clear();

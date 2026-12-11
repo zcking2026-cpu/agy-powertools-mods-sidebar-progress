@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const PLUGIN_ID = 'agy-powertools-mods-sidebar-progress';
+export const UNBOUND_WORKSPACE_KEY = '__unbound__';
 const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const LOCAL_WINDOWS_DRIVE_TYPES = new Set(['Fixed', 'Removable', 'Ram', 'CDRom']);
 const DRIVE_CACHE_TTL_MS = 60_000;
@@ -53,7 +54,7 @@ export function isValidConversationId(id) {
 export function isSafeLocalWorkspacePath(inputPath, platform = process.platform) {
   if (typeof inputPath !== 'string') return false;
   const trimmed = inputPath.trim();
-  if (!trimmed || trimmed.includes('\0')) return false;
+  if (!trimmed || trimmed === UNBOUND_WORKSPACE_KEY || trimmed.includes('\0')) return false;
 
   let candidate = trimmed;
   let fromFileUri = false;
@@ -138,7 +139,7 @@ export function decodeFileUri(uri, platform = process.platform) {
 export function normalizeWorkspaceKey(inputPath, platform = process.platform) {
   if (typeof inputPath !== 'string') return '';
   let raw = inputPath.trim();
-  if (!raw) return '';
+  if (!raw || raw === UNBOUND_WORKSPACE_KEY) return '';
   if (!isSafeLocalWorkspacePath(raw, platform)) return '';
   if (/^file:\/\//i.test(raw)) {
     raw = decodeFileUri(raw, platform);

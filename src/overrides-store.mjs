@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  UNBOUND_WORKSPACE_KEY,
   displayNameFromWorkspacePath,
   getPluginDataDir,
   isLocalDiskWorkspacePath,
@@ -16,6 +17,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   showConversationBadges: true,
   tintSidebarRows: true,
   replaceNativeIcons: true,
+  showUnboundBox: true,
+  autoCollapseCompletedProjects: true,
   gitRefreshIntervalMs: 60_000,
   diskScanIntervalMs: 15_000
 });
@@ -112,7 +115,13 @@ function hydrateOverrides(parsed, now = Date.now()) {
         : DEFAULT_SETTINGS.tintSidebarRows,
       replaceNativeIcons: typeof rawSettings.replaceNativeIcons === 'boolean'
         ? rawSettings.replaceNativeIcons
-        : DEFAULT_SETTINGS.replaceNativeIcons
+        : DEFAULT_SETTINGS.replaceNativeIcons,
+      showUnboundBox: typeof rawSettings.showUnboundBox === 'boolean'
+        ? rawSettings.showUnboundBox
+        : DEFAULT_SETTINGS.showUnboundBox,
+      autoCollapseCompletedProjects: typeof rawSettings.autoCollapseCompletedProjects === 'boolean'
+        ? rawSettings.autoCollapseCompletedProjects
+        : DEFAULT_SETTINGS.autoCollapseCompletedProjects
     }
   };
 }
@@ -502,7 +511,7 @@ export function applyOverrideAction(state, action) {
     if (!isPlainObject(action.settings)) {
       return { ok: false, code: 'INVALID_SETTINGS', message: 'settings object is required' };
     }
-    for (const key of ['showConversationBadges', 'tintSidebarRows', 'replaceNativeIcons']) {
+    for (const key of ['showConversationBadges', 'tintSidebarRows', 'replaceNativeIcons', 'showUnboundBox', 'autoCollapseCompletedProjects']) {
       if (typeof action.settings[key] === 'boolean') {
         state.settings[key] = action.settings[key];
       }
@@ -542,7 +551,10 @@ export function applyOverrideAction(state, action) {
     if (!cid || !isValidConversationId(cid)) {
       return { ok: false, code: 'INVALID_CONVERSATION_ID', message: 'valid conversationId is required' };
     }
-    const workspaceKey = action.workspacePath ? normalizeWorkspaceKey(action.workspacePath) : (action.workspaceKey || '');
+    const rawWsKey = typeof action.workspaceKey === 'string' ? action.workspaceKey.trim() : '';
+    const workspaceKey = action.workspacePath
+      ? normalizeWorkspaceKey(action.workspacePath)
+      : (rawWsKey === UNBOUND_WORKSPACE_KEY ? UNBOUND_WORKSPACE_KEY : rawWsKey);
     const status = String(action.status || '').trim();
     if (!MANUAL_STATUS_SET.has(status)) {
       return { ok: false, code: 'INVALID_STATUS', message: `Unsupported status: ${status}` };
@@ -586,6 +598,9 @@ export function applyOverrideAction(state, action) {
 
   // Workspace-scoped actions below
   const wsRaw = String(action.workspacePath || action.workspaceKey || '').trim();
+  if (!wsRaw || wsRaw === UNBOUND_WORKSPACE_KEY) {
+    return { ok: false, code: 'INVALID_WORKSPACE', message: 'valid workspacePath is required' };
+  }
   const workspaceKey = normalizeWorkspaceKey(wsRaw);
   if (!workspaceKey) {
     return { ok: false, code: 'INVALID_WORKSPACE', message: 'valid workspacePath is required' };

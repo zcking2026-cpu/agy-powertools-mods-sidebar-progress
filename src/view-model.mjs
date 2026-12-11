@@ -1,4 +1,4 @@
-import { displayNameFromWorkspacePath } from './paths.mjs';
+import { UNBOUND_WORKSPACE_KEY, displayNameFromWorkspacePath } from './paths.mjs';
 import { aggregateProject, classifyTask, statusRank } from './status-classifier.mjs';
 
 const STATUS_META = Object.freeze({
@@ -224,9 +224,11 @@ export function buildSharedSnapshot({
   for (const key of Object.keys(overrides?.registeredWorkspaces || {})) allKeys.add(key);
   for (const key of Object.keys(overrides?.projectOverrides || {})) allKeys.add(key);
   for (const key of Object.keys(overrides?.ignoredWorkspaces || {})) allKeys.add(key);
+  allKeys.delete(UNBOUND_WORKSPACE_KEY);
 
   const projects = [];
   const tasksByConversationId = {};
+  const conversationWorkspaceById = {};
 
   for (const workspaceKey of allKeys) {
     const reg = overrides?.registeredWorkspaces?.[workspaceKey] || null;
@@ -236,8 +238,10 @@ export function buildSharedSnapshot({
     const ignored = Boolean(overrides?.ignoredWorkspaces?.[workspaceKey]);
 
     const rawConvs = nativeConversationsByWorkspace.get(workspaceKey) || [];
+    const rawProjectIdByCid = new Map();
     const classifiedTasks = rawConvs.map((conv) => {
       const cid = String(conv.id || conv.conversationId || '');
+      if (cid) rawProjectIdByCid.set(cid, String(conv.projectId || ''));
       const stepInfo = conv.liveStepInfo || stepInfoByConversationId.get(cid) || null;
       const taskOverride = overrides?.taskOverrides?.[cid] || null;
       const archived = Boolean(overrides?.archivedTasks?.[cid] || conv.archived);
@@ -269,9 +273,20 @@ export function buildSharedSnapshot({
     const tasksWithBadges = agg.tasks.map((tv) => {
       const badge = formatTaskBadge(tv);
       const compactStep = formatCompactTaskStep(tv);
-      const entry = { ...tv, badge, compactStep, workspaceKey, workspacePath, projectDisplayName: displayName };
-      if (tv.conversationId && !tv.archived && !ignored) {
-        tasksByConversationId[tv.conversationId] = entry;
+      const entry = {
+        ...tv,
+        badge,
+        compactStep,
+        workspaceKey,
+        workspacePath,
+        projectId: rawProjectIdByCid.get(tv.conversationId) || '',
+        projectDisplayName: displayName
+      };
+      if (tv.conversationId) {
+        conversationWorkspaceById[tv.conversationId] = workspaceKey;
+        if (!tv.archived && !ignored) {
+          tasksByConversationId[tv.conversationId] = entry;
+        }
       }
       return entry;
     });
@@ -305,6 +320,79 @@ export function buildSharedSnapshot({
     return (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
   });
 
+  // Virtual bucket for directoryless (unbound) conversations — strictly isolated from folder projects & Git
+  const rawUnboundConvs = nativeConversationsByWorkspace.get(UNBOUND_WORKSPACE_KEY) || [];
+  const unboundProjectIdByCid = new Map();
+  const unboundClassified = rawUnboundConvs.map((conv) => {
+    const cid = String(conv.id || conv.conversationId || '');
+    if (cid) unboundProjectIdByCid.set(cid, String(conv.projectId || ''));
+    const stepInfo = conv.liveStepInfo || stepInfoByConversationId.get(cid) || null;
+    const taskOverride = overrides?.taskOverrides?.[cid] || null;
+    const archived = Boolean(overrides?.archivedTasks?.[cid] || conv.archived);
+    return classifyTask({
+      conversationId: cid,
+      title: conv.title || cid,
+      nativeSummary: conv,
+      stepInfo,
+      taskOverride,
+      archived
+    });
+  });
+
+  const unboundAgg = aggregateProject({
+    workspaceKey: UNBOUND_WORKSPACE_KEY,
+    workspacePath: '',
+    displayName: '无目录会话',
+    tasks: unboundClassified,
+    projectOverride: null,
+    ignored: false
+  });
+  const sortUnboundByRecency = (a, b) => {
+    const diff = (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
+    if (diff !== 0) return diff;
+    return String(a.conversationId || '').localeCompare(String(b.conversationId || ''));
+  };
+  const unboundEntries = unboundAgg.tasks.map((tv) => {
+    const badge = formatTaskBadge(tv);
+    const compactStep = formatCompactTaskStep(tv);
+    const entry = {
+      ...tv,
+      badge,
+      compactStep,
+      workspaceKey: UNBOUND_WORKSPACE_KEY,
+      workspacePath: '',
+      projectId: unboundProjectIdByCid.get(tv.conversationId) || '',
+      projectDisplayName: '无目录会话'
+    };
+    if (tv.conversationId) {
+      conversationWorkspaceById[tv.conversationId] = UNBOUND_WORKSPACE_KEY;
+      if (!tv.archived) {
+        tasksByConversationId[tv.conversationId] = entry;
+      }
+    }
+    return entry;
+  });
+  const visibleUnboundTasks = unboundEntries.filter((t) => !t.archived).sort(sortUnboundByRecency);
+  const archivedUnboundTasks = unboundEntries.filter((t) => t.archived).sort(sortUnboundByRecency);
+  const unboundProject = {
+    workspaceKey: UNBOUND_WORKSPACE_KEY,
+    workspacePath: '',
+    displayName: '无目录会话',
+    isUnbound: true,
+    totalVisibleTasks: unboundAgg.totalVisibleTasks,
+    completedTaskCount: unboundAgg.completedTaskCount,
+    remainingTaskCount: unboundAgg.remainingTaskCount,
+    unknownTaskCount: unboundAgg.unknownTaskCount,
+    headlineStatus: unboundAgg.headlineStatus,
+    progressBadge: formatProjectBadge(unboundAgg),
+    compactProgress: formatCompactProjectMeta(unboundAgg),
+    git: null,
+    compactGit: { visible: false, tone: 'muted', iconKind: 'none', text: '' },
+    tasks: visibleUnboundTasks,
+    allTasks: [...visibleUnboundTasks, ...archivedUnboundTasks],
+    updatedAtMs: unboundAgg.updatedAtMs || 0
+  };
+
   let noCdpNotice = '';
   if (!cdpStatus?.connected) {
     const coverageHint = scanCoverage && !scanCoverage.complete
@@ -321,6 +409,8 @@ export function buildSharedSnapshot({
     noCdpNotice,
     settings: overrides?.settings || {},
     projects,
-    tasksByConversationId
+    unboundProject,
+    tasksByConversationId,
+    conversationWorkspaceById
   };
 }

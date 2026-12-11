@@ -31,6 +31,8 @@ import { startAuxPaneServer } from '../src/aux-pane-server.mjs';
 import { applyOverrideAction, readOverrides, updateOverrides } from '../src/overrides-store.mjs';
 import { classifyTask } from '../src/status-classifier.mjs';
 import { buildSharedSnapshot } from '../src/view-model.mjs';
+import { UNBOUND_WORKSPACE_KEY } from '../src/paths.mjs';
+import { createHostWorkspaceScanner } from '../src/workspace-inventory.mjs';
 import { mergeTelemetryAndDiskState, startSidecar } from '../src/sidecar-main.mjs';
 
 class MockElement {
@@ -3067,4 +3069,133 @@ test('active agent reports independently without Redux, multi-Hub preserves live
     stepInfo: recoveredConv.liveStepInfo
   });
   assert.equal(classifiedRecovered.effectiveStatus, 'completed');
+});
+
+test('unbound conversations aggregate across disk fallback, multi-Hub upgrade, annotation binding, and stay isolated from convToWorkspace and Git', async () => {
+  const appDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ptmod-unbound-app-'));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ptmod-unbound-data-'));
+  const realDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ptmod-unbound-real-'));
+  try {
+    const convDir = path.join(appDataDir, 'conversations');
+    fs.mkdirSync(convDir, { recursive: true });
+    // 3 readable conversation DB files: empty workspacePath, deleted/missing directory path, and valid real dir
+    fs.writeFileSync(path.join(convDir, 'conv-disk-empty.db'), 'stub');
+    fs.writeFileSync(path.join(convDir, 'conv-disk-deleted.db'), 'stub');
+    fs.writeFileSync(path.join(convDir, 'conv-disk-real.db'), 'stub');
+    fs.writeFileSync(path.join(convDir, 'conv-disk-ann-bound.db'), 'stub');
+
+    // Add an annotation binding conv-disk-ann-bound to realDir (even with NO brain/ transcript file!)
+    const annDir = path.join(appDataDir, 'annotations');
+    fs.mkdirSync(annDir, { recursive: true });
+    const fileUri = `file:///${realDir.replace(/\\/g, '/')}`;
+    fs.writeFileSync(path.join(annDir, 'conv-disk-ann-bound.json'), JSON.stringify({ uri: fileUri }));
+
+    const missingDir = path.join(realDir, 'deleted-subdir-does-not-exist');
+    const scanner = createHostWorkspaceScanner(appDataDir, {
+      resolveDriveTypes: () => new Map([['C', 'Fixed'], ['D', 'Fixed'], ['E', 'Fixed']]),
+      readDbMetadata: (cid) => {
+        if (cid === 'conv-disk-empty') return { ok: true, workspacePath: '', hasSteps: true, lastGenError: '', updatedAtMs: 2100 };
+        if (cid === 'conv-disk-deleted') return { ok: true, workspacePath: missingDir, hasSteps: false, lastGenError: 'old err', updatedAtMs: 2200 };
+        if (cid === 'conv-disk-ann-bound') return { ok: true, workspacePath: '', hasSteps: true, lastGenError: '', updatedAtMs: 2300 };
+        if (cid === 'conv-disk-real') return { ok: true, workspacePath: realDir, hasSteps: true, lastGenError: '', updatedAtMs: 2400 };
+        return { ok: false, skippedReason: 'unreadable' };
+      }
+    });
+    const hostScanned = scanner.scanPass();
+
+    // convToWorkspace from scanner MUST NEVER contain UNBOUND_WORKSPACE_KEY
+    assert.equal(Object.values(hostScanned.conversationToWorkspace).includes(UNBOUND_WORKSPACE_KEY), false);
+    assert.equal(hostScanned.conversationToWorkspace['conv-disk-empty'], undefined);
+    assert.equal(hostScanned.conversationToWorkspace['conv-disk-deleted'], undefined);
+    assert.ok(hostScanned.conversationToWorkspace['conv-disk-ann-bound']);
+    assert.ok(hostScanned.conversationToWorkspace['conv-disk-real']);
+
+    const realKey = hostScanned.conversationToWorkspace['conv-disk-real'];
+    const emptyDiskRow = hostScanned.scannedConversations.find((c) => c.id === 'conv-disk-empty');
+    const deletedDiskRow = hostScanned.scannedConversations.find((c) => c.id === 'conv-disk-deleted');
+    assert.equal(emptyDiskRow?.workspaceKey, UNBOUND_WORKSPACE_KEY);
+    assert.equal(deletedDiskRow?.workspaceKey, UNBOUND_WORKSPACE_KEY);
+
+    // Multi-Hub telemetry: conv-upgrade starts unbound in Hub A, gets real folder in Hub B; conv-pure-unbound stays unbound with projectId
+    const hubA = {
+      capturedAtMs: 5000,
+      projects: [],
+      headers: [{ hid: 'hdr-dirless', projectId: '', folderUri: '', childConversationIds: ['conv-pure-unbound'] }],
+      resolvedHeaders: [],
+      excludedConversationIds: [],
+      conversations: [
+        { id: 'conv-upgrade', title: 'Upgraded Chat', projectId: '', workspaceUri: '', status: 2, waiting: true, lastModifiedMs: 5000, fromLiveAgent: true },
+        { id: 'conv-pure-unbound', title: 'Playground Chat', projectId: 'pg-1', workspaceUri: '', status: 1, terminationReason: 4, lastModifiedMs: 4900, fromLiveAgent: false }
+      ]
+    };
+    const hubB = {
+      capturedAtMs: 4800,
+      projects: [{ projectId: 'p-real', name: 'real', folderUri: fileUri }],
+      headers: [],
+      resolvedHeaders: [],
+      excludedConversationIds: [],
+      conversations: [
+        { id: 'conv-upgrade', title: 'Upgraded Chat', projectId: 'p-real', workspaceUri: fileUri, status: 1, waiting: false, lastModifiedMs: 4800, fromLiveAgent: false }
+      ]
+    };
+
+    const merged = mergeTelemetryAndDiskState({ telemetryList: [hubA, hubB], hostScanned });
+
+    // 1. convToWorkspace MUST hold real workspace keys ONLY; directoryless header with 1 unbound child stays unresolved
+    assert.equal(Object.values(merged.convToWorkspace).includes(UNBOUND_WORKSPACE_KEY), false);
+    assert.equal(merged.convToWorkspace['conv-pure-unbound'], undefined);
+    assert.equal(merged.convToWorkspace['conv-disk-empty'], undefined);
+    assert.equal(merged.convToWorkspace['conv-disk-deleted'], undefined);
+    assert.equal(merged.convToWorkspace['conv-upgrade'], realKey);
+    const resolvedDirless = resolveHeaderIdentities(hubA.headers, merged.convToWorkspace);
+    assert.equal(resolvedDirless.has('hdr-dirless'), false);
+
+    // 2. discoveredWorkspaces NEVER contains UNBOUND_WORKSPACE_KEY
+    assert.equal(merged.discoveredWorkspaces.has(UNBOUND_WORKSPACE_KEY), false);
+
+    // 3. Zero double-counting: conv-upgrade & conv-disk-ann-bound live ONLY in realKey; pure/empty/deleted live in UNBOUND_WORKSPACE_KEY
+    const realIds = (merged.nativeConversationsByWorkspace.get(realKey) || []).map((c) => c.id);
+    const unboundIds = (merged.nativeConversationsByWorkspace.get(UNBOUND_WORKSPACE_KEY) || []).map((c) => c.id);
+    assert.ok(realIds.includes('conv-upgrade'));
+    assert.ok(realIds.includes('conv-disk-real'));
+    assert.ok(realIds.includes('conv-disk-ann-bound'));
+    assert.equal(unboundIds.includes('conv-upgrade'), false);
+    assert.equal(unboundIds.includes('conv-disk-ann-bound'), false);
+    assert.ok(unboundIds.includes('conv-pure-unbound'));
+    assert.ok(unboundIds.includes('conv-disk-empty'));
+    assert.ok(unboundIds.includes('conv-disk-deleted'));
+
+    // 4. Unified conversationLookupById covers live, upgraded, AND disk-only unbound rows including projectId
+    assert.deepEqual(merged.conversationLookupById.get('conv-pure-unbound'), {
+      workspaceKey: UNBOUND_WORKSPACE_KEY,
+      workspacePath: '',
+      projectId: 'pg-1'
+    });
+    assert.deepEqual(merged.conversationLookupById.get('conv-disk-empty'), {
+      workspaceKey: UNBOUND_WORKSPACE_KEY,
+      workspacePath: '',
+      projectId: ''
+    });
+    assert.deepEqual(merged.conversationLookupById.get('conv-disk-deleted'), {
+      workspaceKey: UNBOUND_WORKSPACE_KEY,
+      workspacePath: '',
+      projectId: ''
+    });
+    assert.equal(merged.conversationLookupById.get('conv-upgrade')?.workspaceKey, realKey);
+    assert.equal(merged.conversationLookupById.get('conv-upgrade')?.projectId, 'p-real');
+
+    // 5. startSidecar rejects refresh_git targeting UNBOUND_WORKSPACE_KEY before probing Git
+    const sidecar = await startSidecar({ dataDir, appDataDir, enableCdp: false });
+    try {
+      const badGit = await sidecar.handleAction({ type: 'refresh_git', workspacePath: UNBOUND_WORKSPACE_KEY });
+      assert.equal(badGit.ok, false);
+      assert.equal(badGit.code, 'INVALID_WORKSPACE');
+    } finally {
+      await sidecar.stop();
+    }
+  } finally {
+    fs.rmSync(appDataDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(realDir, { recursive: true, force: true });
+  }
 });

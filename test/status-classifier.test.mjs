@@ -9,6 +9,7 @@ import {
   aggregateProject,
   classifyTask
 } from '../src/status-classifier.mjs';
+import { UNBOUND_WORKSPACE_KEY } from '../src/paths.mjs';
 import {
   buildSharedSnapshot,
   formatCompactGitMeta,
@@ -297,4 +298,87 @@ test('aggregateProject preserves completed+remaining+unknown===total and formats
 
   assert.equal(formatCompactTaskStep(tCrashed).text, '3/7');
   assert.equal(formatCompactTaskStep(tDone1).visible, false);
+});
+
+test('buildSharedSnapshot isolates UNBOUND_WORKSPACE_KEY into unboundProject, preserves allTasks for archive recovery, and emits conversationWorkspaceById including archived', () => {
+  const snap = buildSharedSnapshot({
+    overrides: {
+      settings: { showUnboundBox: true, autoCollapseCompletedProjects: true },
+      projectOverrides: {},
+      taskOverrides: {},
+      ignoredWorkspaces: {},
+      archivedTasks: { 'c-u-arch': true, 'c-f-arch': true }
+    },
+    discoveredWorkspaces: new Map([
+      ['d:/p/alpha', { workspaceKey: 'd:/p/alpha', workspacePath: 'D:\\p\\alpha', displayName: 'alpha' }]
+    ]),
+    nativeConversationsByWorkspace: new Map([
+      ['d:/p/alpha', [
+        { id: 'c-f-vis', title: 'Folder Done', status: 1, terminationReason: 4, lastModifiedMs: 500 },
+        { id: 'c-f-arch', title: 'Folder Archived', status: 1, terminationReason: 4, lastModifiedMs: 400 }
+      ]],
+      [UNBOUND_WORKSPACE_KEY, [
+        { id: 'c-u-old', title: 'Older Unbound', projectId: 'proj-u1', status: 1, terminationReason: 2, lastModifiedMs: 1000 },
+        { id: 'c-u-tie-b', title: 'Tie B', projectId: '', status: 1, terminationReason: 4, lastModifiedMs: 3000 },
+        { id: 'c-u-tie-a', title: 'Tie A', projectId: 'proj-u2', status: 2, waiting: true, lastModifiedMs: 3000 },
+        { id: 'c-u-arch', title: 'Archived Unbound', projectId: '', status: 1, terminationReason: 4, lastModifiedMs: 9000 }
+      ]]
+    ]),
+    stepInfoByConversationId: new Map(),
+    gitByWorkspaceKey: new Map(),
+    cdpStatus: { connected: true }
+  });
+
+  // Folder projects MUST never contain UNBOUND_WORKSPACE_KEY
+  assert.equal(snap.projects.length, 1);
+  assert.equal(snap.projects[0].workspaceKey, 'd:/p/alpha');
+
+  // unboundProject carries visible tasks sorted by updatedAtMs desc, tie-broken by conversationId asc
+  assert.ok(snap.unboundProject);
+  assert.equal(snap.unboundProject.workspaceKey, UNBOUND_WORKSPACE_KEY);
+  assert.equal(snap.unboundProject.workspacePath, '');
+  assert.equal(snap.unboundProject.displayName, '无目录会话');
+  assert.equal(snap.unboundProject.isUnbound, true);
+  assert.equal(snap.unboundProject.git, null);
+  assert.deepEqual(snap.unboundProject.compactGit, { visible: false, tone: 'muted', iconKind: 'none', text: '' });
+  assert.deepEqual(snap.unboundProject.tasks.map((t) => t.conversationId), ['c-u-tie-a', 'c-u-tie-b', 'c-u-old']);
+  assert.equal(snap.unboundProject.allTasks.length, 4);
+  assert.equal(snap.unboundProject.allTasks.filter((t) => t.archived).map((t) => t.conversationId)[0], 'c-u-arch');
+
+  // tasksByConversationId strictly obeys INV-5 (visible only) while carrying unbound metadata
+  assert.equal(snap.tasksByConversationId['c-u-arch'], undefined);
+  assert.equal(snap.tasksByConversationId['c-f-arch'], undefined);
+  assert.equal(snap.tasksByConversationId['c-u-tie-a'].workspaceKey, UNBOUND_WORKSPACE_KEY);
+  assert.equal(snap.tasksByConversationId['c-u-tie-a'].workspacePath, '');
+  assert.equal(snap.tasksByConversationId['c-u-tie-a'].projectId, 'proj-u2');
+  assert.equal(snap.tasksByConversationId['c-u-tie-a'].projectDisplayName, '无目录会话');
+
+  // conversationWorkspaceById includes BOTH visible and archived conversations across folder & unbound
+  assert.equal(snap.conversationWorkspaceById['c-f-vis'], 'd:/p/alpha');
+  assert.equal(snap.conversationWorkspaceById['c-f-arch'], 'd:/p/alpha');
+  assert.equal(snap.conversationWorkspaceById['c-u-old'], UNBOUND_WORKSPACE_KEY);
+  assert.equal(snap.conversationWorkspaceById['c-u-arch'], UNBOUND_WORKSPACE_KEY);
+
+  // Archiving ALL unbound conversations empties unboundProject.tasks while retaining allTasks for Aux Pane recovery
+  const allArchivedSnap = buildSharedSnapshot({
+    overrides: {
+      settings: {},
+      projectOverrides: {},
+      taskOverrides: {},
+      ignoredWorkspaces: {},
+      archivedTasks: { 'c-u-only': true }
+    },
+    discoveredWorkspaces: new Map(),
+    nativeConversationsByWorkspace: new Map([
+      [UNBOUND_WORKSPACE_KEY, [{ id: 'c-u-only', title: 'Only Unbound', status: 1, terminationReason: 4, lastModifiedMs: 100 }]]
+    ]),
+    stepInfoByConversationId: new Map(),
+    gitByWorkspaceKey: new Map(),
+    cdpStatus: { connected: false }
+  });
+  assert.equal(allArchivedSnap.unboundProject.tasks.length, 0);
+  assert.equal(allArchivedSnap.unboundProject.allTasks.length, 1);
+  assert.equal(allArchivedSnap.unboundProject.allTasks[0].archived, true);
+  assert.equal(allArchivedSnap.tasksByConversationId['c-u-only'], undefined);
+  assert.equal(allArchivedSnap.conversationWorkspaceById['c-u-only'], UNBOUND_WORKSPACE_KEY);
 });

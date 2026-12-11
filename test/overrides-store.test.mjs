@@ -5,6 +5,11 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  UNBOUND_WORKSPACE_KEY,
+  isSafeLocalWorkspacePath,
+  normalizeWorkspaceKey
+} from '../src/paths.mjs';
+import {
   DEFAULT_SETTINGS,
   MANUAL_OVERRIDE_STATUSES,
   OVERRIDES_SCHEMA_VERSION,
@@ -332,4 +337,81 @@ test('createEmptyOverrides produces valid v2 shape', () => {
   assert.deepEqual(empty.ignoredWorkspaces, {});
   assert.deepEqual(empty.archivedTasks, {});
   assert.equal(empty.settings.showConversationBadges, true);
+  assert.equal(empty.settings.showUnboundBox, true);
+  assert.equal(empty.settings.autoCollapseCompletedProjects, true);
+});
+
+test('UNBOUND_WORKSPACE_KEY sentinel is rejected by path normalization and workspace-scoped actions, while allowed on task overrides & new settings', () => {
+  assert.equal(UNBOUND_WORKSPACE_KEY, '__unbound__');
+  assert.equal(isSafeLocalWorkspacePath(UNBOUND_WORKSPACE_KEY, 'win32'), false);
+  assert.equal(isSafeLocalWorkspacePath(UNBOUND_WORKSPACE_KEY, 'linux'), false);
+  assert.equal(normalizeWorkspaceKey(UNBOUND_WORKSPACE_KEY, 'win32'), '');
+  assert.equal(normalizeWorkspaceKey(UNBOUND_WORKSPACE_KEY, 'linux'), '');
+  assert.equal(DEFAULT_SETTINGS.showUnboundBox, true);
+  assert.equal(DEFAULT_SETTINGS.autoCollapseCompletedProjects, true);
+
+  const dir = mkTempDir('ptmod-unbound-ov-');
+  try {
+    const st = createEmptyOverrides(5000);
+    for (const badAction of [
+      { type: 'set_project_override', workspaceKey: UNBOUND_WORKSPACE_KEY, status: 'completed' },
+      { type: 'set_project_override', workspacePath: UNBOUND_WORKSPACE_KEY, status: 'completed' },
+      { type: 'clear_project_override', workspaceKey: UNBOUND_WORKSPACE_KEY },
+      { type: 'set_ignored', workspaceKey: UNBOUND_WORKSPACE_KEY, ignored: true },
+      { type: 'register_workspace', workspacePath: UNBOUND_WORKSPACE_KEY },
+      { type: 'unregister_workspace', workspaceKey: UNBOUND_WORKSPACE_KEY }
+    ]) {
+      const res = applyOverrideAction(st, badAction);
+      assert.equal(res.ok, false, `Expected ${badAction.type} to reject UNBOUND_WORKSPACE_KEY`);
+      assert.equal(res.code, 'INVALID_WORKSPACE');
+    }
+
+    // Task overrides and archive actions MUST preserve UNBOUND_WORKSPACE_KEY cleanly
+    const tOv = applyOverrideAction(st, {
+      type: 'set_task_override',
+      conversationId: 'conv-unbound-1',
+      workspaceKey: UNBOUND_WORKSPACE_KEY,
+      workspacePath: '',
+      status: 'completed',
+      currentTotalSteps: 3,
+      now: 6000
+    });
+    assert.equal(tOv.ok, true);
+    assert.equal(tOv.workspaceKey, UNBOUND_WORKSPACE_KEY);
+    assert.equal(st.taskOverrides['conv-unbound-1'].workspaceKey, UNBOUND_WORKSPACE_KEY);
+    assert.equal(st.taskOverrides['conv-unbound-1'].completedSteps, 3);
+
+    const tSteps = applyOverrideAction(st, {
+      type: 'set_task_steps',
+      conversationId: 'conv-unbound-2',
+      workspaceKey: UNBOUND_WORKSPACE_KEY,
+      status: 'needs_condition',
+      completedSteps: 1,
+      totalSteps: 4,
+      conditionNote: '等待配置',
+      now: 6100
+    });
+    assert.equal(tSteps.ok, true);
+    assert.equal(st.taskOverrides['conv-unbound-2'].workspaceKey, UNBOUND_WORKSPACE_KEY);
+
+    const tArch = applyOverrideAction(st, { type: 'set_task_archived', conversationId: 'conv-unbound-1', archived: true });
+    assert.equal(tArch.ok, true);
+    assert.equal(st.archivedTasks['conv-unbound-1'], true);
+
+    const tClear = applyOverrideAction(st, { type: 'clear_task_override', conversationId: 'conv-unbound-1' });
+    assert.equal(tClear.ok, true);
+    assert.equal(st.taskOverrides['conv-unbound-1'], undefined);
+
+    // Settings persistence & hydration for showUnboundBox and autoCollapseCompletedProjects
+    const upd = updateOverrides((s) => applyOverrideAction(s, {
+      type: 'update_settings',
+      settings: { showUnboundBox: false, autoCollapseCompletedProjects: false }
+    }), { dataDir: dir, now: () => 7000 });
+    assert.equal(upd.result.ok, true);
+    const reloaded = readOverrides(dir);
+    assert.equal(reloaded.settings.showUnboundBox, false);
+    assert.equal(reloaded.settings.autoCollapseCompletedProjects, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
