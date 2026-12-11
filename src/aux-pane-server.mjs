@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import { UNBOUND_WORKSPACE_KEY } from './paths.mjs';
 
 const MAX_BODY_BYTES = 128 * 1024;
 
@@ -91,18 +92,23 @@ function renderAuxClientScript() {
     if (t.staleSteps) detailParts.push('历史缓存步骤');
     if (t.taskOverrideSuspendedReason) detailParts.push('原手工完成已因新进展自动挂起');
 
+    const baseTarget = {
+      workspacePath: proj.workspacePath || '',
+      ...(proj.workspaceKey ? { workspaceKey: proj.workspaceKey } : {}),
+      conversationId: cid
+    };
+
     const btnRow = isArchived
       ? el('div', { className: 'btn-row' },
           el('button', {
-            onClick: () => sendAction({ type: 'set_task_archived', workspacePath: proj.workspacePath, conversationId: cid, archived: false })
+            onClick: () => sendAction({ type: 'set_task_archived', ...baseTarget, archived: false })
           }, '恢复显示')
         )
       : el('div', { className: 'btn-row' },
           el('button', {
             onClick: () => sendAction({
               type: 'set_task_override',
-              workspacePath: proj.workspacePath,
-              conversationId: cid,
+              ...baseTarget,
               status: 'completed',
               currentTotalSteps: t.totalSteps || 0
             })
@@ -110,8 +116,7 @@ function renderAuxClientScript() {
           el('button', {
             onClick: () => sendAction({
               type: 'set_task_override',
-              workspacePath: proj.workspacePath,
-              conversationId: cid,
+              ...baseTarget,
               status: 'needs_condition',
               currentTotalSteps: t.totalSteps || 0,
               currentCompletedSteps: t.completedSteps || 0,
@@ -121,8 +126,7 @@ function renderAuxClientScript() {
           el('button', {
             onClick: () => sendAction({
               type: 'set_task_override',
-              workspacePath: proj.workspacePath,
-              conversationId: cid,
+              ...baseTarget,
               status: 'crashed',
               currentTotalSteps: t.totalSteps || 0,
               currentCompletedSteps: t.completedSteps || 0
@@ -130,11 +134,11 @@ function renderAuxClientScript() {
           }, '✕ 异常'),
           (t.hasManualOverride || t.overrideSuspended)
             ? el('button', {
-                onClick: () => sendAction({ type: 'clear_task_override', workspacePath: proj.workspacePath, conversationId: cid })
+                onClick: () => sendAction({ type: 'clear_task_override', ...baseTarget })
               }, '恢复自动')
             : null,
           el('button', {
-            onClick: () => sendAction({ type: 'set_task_archived', workspacePath: proj.workspacePath, conversationId: cid, archived: true })
+            onClick: () => sendAction({ type: 'set_task_archived', ...baseTarget, archived: true })
           }, '归档')
         );
 
@@ -148,6 +152,46 @@ function renderAuxClientScript() {
       detailParts.length ? el('div', { className: 'task-meta' }, detailParts.join(' · ')) : null,
       btnRow
     );
+  }
+
+  function renderUnboundCard(unbound) {
+    const header = el('div', { className: 'card-head' },
+      el('div', { className: 'card-title-wrap' },
+        el('strong', { className: 'card-title' }, unbound.displayName || '无目录会话'),
+        el('span', { className: 'card-path' }, '未绑定本地项目目录的临时 / Playground 会话')
+      ),
+      el('div', { className: 'badges' },
+        unbound.progressBadge && unbound.progressBadge.visible
+          ? el('span', { className: 'pill tone-' + unbound.progressBadge.tone }, unbound.progressBadge.text)
+          : el('span', { className: 'pill tone-muted' }, '已归档 / 空闲')
+      )
+    );
+
+    const summaryParts = [];
+    if ((unbound.totalVisibleTasks || 0) > 0) {
+      summaryParts.push('任务统计: 已完成 ' + (unbound.completedTaskCount || 0) + ' · 未完成 ' + (unbound.remainingTaskCount || 0));
+      if ((unbound.unknownTaskCount || 0) > 0) summaryParts.push('待确认 ' + unbound.unknownTaskCount);
+    }
+    const summaryLine = summaryParts.length
+      ? el('div', { className: 'meta-line' }, summaryParts.join(' | '))
+      : null;
+
+    const visibleTasks = (unbound.tasks || []).filter((t) => !t.archived);
+    const allList = Array.isArray(unbound.allTasks) ? unbound.allTasks : (unbound.tasks || []);
+    const archivedTasks = allList.filter((t) => t.archived);
+
+    const taskList = visibleTasks.length > 0
+      ? el('div', { className: 'task-list' }, visibleTasks.map((t) => renderTaskRow(unbound, t, false)))
+      : null;
+
+    const archivedSection = archivedTasks.length > 0
+      ? el('details', { className: 'archived-box' },
+          el('summary', null, '已归档任务 (' + archivedTasks.length + ')'),
+          el('div', { className: 'task-list' }, archivedTasks.map((t) => renderTaskRow(unbound, t, true)))
+        )
+      : null;
+
+    return el('section', { className: 'card card-unbound' }, header, summaryLine, taskList, archivedSection);
   }
 
   function renderProjectCard(proj) {
@@ -268,14 +312,41 @@ function renderAuxClientScript() {
             onChange: (e) => sendAction({ type: 'update_settings', settings: { replaceNativeIcons: e.target.checked } })
           }),
           ' 替换原生目录与任务图标'
+        ),
+        el('label', null,
+          el('input', {
+            type: 'checkbox',
+            checked: snap.settings?.showUnboundBox !== false ? 'checked' : null,
+            onChange: (e) => sendAction({ type: 'update_settings', settings: { showUnboundBox: e.target.checked } })
+          }),
+          ' 无目录会话置顶框'
+        ),
+        el('label', null,
+          el('input', {
+            type: 'checkbox',
+            checked: snap.settings?.autoCollapseCompletedProjects !== false ? 'checked' : null,
+            onChange: (e) => sendAction({ type: 'update_settings', settings: { autoCollapseCompletedProjects: e.target.checked } })
+          }),
+          ' 已完成目录自动折叠'
         )
       )
     );
 
+    const unboundAll = Array.isArray(snap.unboundProject?.allTasks)
+      ? snap.unboundProject.allTasks
+      : (Array.isArray(snap.unboundProject?.tasks) ? snap.unboundProject.tasks : []);
+    const cards = [];
+    if (snap.unboundProject && unboundAll.length > 0) {
+      cards.push(renderUnboundCard(snap.unboundProject));
+    }
+    for (const proj of (snap.projects || [])) {
+      cards.push(renderProjectCard(proj));
+    }
+
     const list = el('main', { className: 'list' },
-      (snap.projects || []).length === 0
+      cards.length === 0
         ? el('div', { className: 'empty' }, '暂无已发现项目，请在上方添加本地项目目录或在任意项目发起会话。')
-        : snap.projects.map(renderProjectCard)
+        : cards
     );
 
     root.appendChild(topBar);
@@ -410,14 +481,30 @@ export function startAuxPaneServer({
       }
       if (req.method === 'POST' && url.pathname === '/api/action') {
         const body = await readJsonBody(req);
+        if (
+          body?.type === 'refresh_git'
+          && (
+            String(body.workspacePath || '').trim() === UNBOUND_WORKSPACE_KEY
+            || String(body.workspaceKey || '').trim() === UNBOUND_WORKSPACE_KEY
+          )
+        ) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_WORKSPACE', message: 'Cannot refresh git for unbound conversations' });
+          return;
+        }
         const result = await onAction?.(body);
         sendJson(res, result?.ok === false ? 400 : 200, result || { ok: true });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/refresh-git') {
         const body = await readJsonBody(req);
-        const result = await onRefreshGit?.(body?.workspacePath || '');
-        sendJson(res, 200, result || { ok: true });
+        const rawWs = String(body?.workspacePath || '').trim();
+        const rawKey = String(body?.workspaceKey || '').trim();
+        if (rawWs === UNBOUND_WORKSPACE_KEY || rawKey === UNBOUND_WORKSPACE_KEY) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_WORKSPACE', message: 'Cannot refresh git for unbound conversations' });
+          return;
+        }
+        const result = await onRefreshGit?.(rawWs);
+        sendJson(res, result?.ok === false ? 400 : 200, result || { ok: true });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/rescan') {

@@ -2568,7 +2568,13 @@ test('Aux Pane server enforces constant-time token auth and supports no-CDP work
     auxDoc.body.appendChild(appDiv);
     const auxActionsSent = [];
     let taskHasOverride = true;
-    const auxSettings = { showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: true };
+    const auxSettings = {
+      showConversationBadges: true,
+      tintSidebarRows: true,
+      replaceNativeIcons: true,
+      showUnboundBox: true,
+      autoCollapseCompletedProjects: true
+    };
     const auxSandbox = {
       document: auxDoc,
       location: { search: `?token=${token}` },
@@ -2631,10 +2637,12 @@ test('Aux Pane server enforces constant-time token auth and supports no-CDP work
 
     // F-005: Verify rendered Aux Pane checkboxes reflect settings and dispatch single-setting update_settings payloads
     const checkboxes = appDiv.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'checkbox');
-    assert.equal(checkboxes.length, 3);
+    assert.equal(checkboxes.length, 5);
     assert.equal(checkboxes[0].getAttribute('checked'), 'checked');
     assert.equal(checkboxes[1].getAttribute('checked'), 'checked');
     assert.equal(checkboxes[2].getAttribute('checked'), 'checked');
+    assert.equal(checkboxes[3].getAttribute('checked'), 'checked');
+    assert.equal(checkboxes[4].getAttribute('checked'), 'checked');
 
     checkboxes[1].dispatch('change', { target: { checked: false } });
     await new Promise((r) => setTimeout(r, 20));
@@ -2648,6 +2656,18 @@ test('Aux Pane server enforces constant-time token auth and supports no-CDP work
     assert.deepEqual(auxActionsSent[2], { type: 'update_settings', settings: { replaceNativeIcons: false } });
     const refreshedCheckboxes2 = appDiv.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'checkbox');
     assert.equal(refreshedCheckboxes2[2].getAttribute('checked'), null);
+
+    refreshedCheckboxes2[3].dispatch('change', { target: { checked: false } });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(auxActionsSent[3], { type: 'update_settings', settings: { showUnboundBox: false } });
+    const refreshedCheckboxes3 = appDiv.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'checkbox');
+    assert.equal(refreshedCheckboxes3[3].getAttribute('checked'), null);
+
+    refreshedCheckboxes3[4].dispatch('change', { target: { checked: false } });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(auxActionsSent[4], { type: 'update_settings', settings: { autoCollapseCompletedProjects: false } });
+    const refreshedCheckboxes4 = appDiv.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'checkbox');
+    assert.equal(refreshedCheckboxes4[4].getAttribute('checked'), null);
 
     // F-015: Malformed request target returns HTTP 400 without crashing the server, and subsequent authenticated snapshot succeeds
     const rawResp = await new Promise((resolve, reject) => {
@@ -3888,4 +3908,158 @@ test('guarded auto-collapse collapses completed projects, honors confirmed manua
   renderer.dispose();
   assert.equal((doc.captureListeners.get('click') || []).length, 0);
   assert.equal((doc.captureListeners.get('keydown') || []).length, 0);
+});
+
+test('Aux Pane rejects UNBOUND_WORKSPACE_KEY on refresh-git and keeps unbound card mounted for archive recovery when last task is archived', async () => {
+  const token = 'aux-unbound-secret';
+  let refreshGitCalls = 0;
+  let actionCalls = 0;
+
+  const srv = await startAuxPaneServer({
+    port: 0,
+    token,
+    getSnapshot: () => ({ projects: [], unboundProject: null, cdpStatus: { connected: false } }),
+    onAction: async () => { actionCalls++; return { ok: true }; },
+    onRefreshGit: async () => { refreshGitCalls++; return { ok: true }; },
+    onRescanInventory: async () => ({ ok: true })
+  });
+
+  try {
+    // 1. /api/refresh-git rejects UNBOUND_WORKSPACE_KEY before calling onRefreshGit
+    const badRefresh = await fetch(`${srv.url}/api/refresh-git`, {
+      method: 'POST',
+      headers: { 'x-sidecar-token': token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspacePath: UNBOUND_WORKSPACE_KEY })
+    });
+    assert.equal(badRefresh.status, 400);
+    assert.equal((await badRefresh.json()).code, 'INVALID_WORKSPACE');
+    assert.equal(refreshGitCalls, 0);
+
+    // 2. /api/action with refresh_git rejects UNBOUND_WORKSPACE_KEY before calling onAction
+    const badAct = await fetch(`${srv.url}/api/action`, {
+      method: 'POST',
+      headers: { 'x-sidecar-token': token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'refresh_git', workspacePath: UNBOUND_WORKSPACE_KEY })
+    });
+    assert.equal(badAct.status, 400);
+    assert.equal((await badAct.json()).code, 'INVALID_WORKSPACE');
+    assert.equal(actionCalls, 0);
+
+    // 3. Rendered Aux client renders 无目录会话 card above folder projects and preserves archive recovery even when all unbound tasks are archived
+    const clientJs = await (await fetch(`${srv.url}/aux-client.js`)).text();
+    const auxDoc = new MockDocument();
+    const appDiv = auxDoc.createElement('div');
+    appDiv.setAttribute('id', 'app');
+    auxDoc.body.appendChild(appDiv);
+
+    let archivedFlag = false;
+    const sent = [];
+    const buildUnboundSnap = () => {
+      const task = {
+        conversationId: 'conv-u-last',
+        taskKey: 'conv-u-last',
+        title: 'Last Unbound Chat',
+        workspaceKey: UNBOUND_WORKSPACE_KEY,
+        workspacePath: '',
+        archived: archivedFlag,
+        hasManualOverride: false,
+        overrideSuspended: false,
+        totalSteps: 2,
+        completedSteps: 1,
+        remainingSteps: 1,
+        badge: { visible: true, tone: 'warning', text: '⏸ 1/2 剩1' }
+      };
+      return {
+        cdpStatus: { connected: true },
+        noCdpNotice: '',
+        settings: { showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: true, showUnboundBox: true, autoCollapseCompletedProjects: true },
+        unboundProject: {
+          workspaceKey: UNBOUND_WORKSPACE_KEY,
+          workspacePath: '',
+          displayName: '无目录会话',
+          isUnbound: true,
+          totalVisibleTasks: archivedFlag ? 0 : 1,
+          completedTaskCount: 0,
+          remainingTaskCount: archivedFlag ? 0 : 1,
+          unknownTaskCount: 0,
+          progressBadge: archivedFlag
+            ? { visible: false, tone: 'muted', text: '' }
+            : { visible: true, tone: 'warning', text: '⏸ 完0 差1 · 1/2' },
+          git: null,
+          tasks: archivedFlag ? [] : [task],
+          allTasks: [task]
+        },
+        projects: [{
+          workspaceKey: 'd:/p/demo',
+          workspacePath: 'D:\\p\\demo',
+          displayName: 'demo',
+          ignored: false,
+          totalVisibleTasks: 0,
+          completedTaskCount: 0,
+          remainingTaskCount: 0,
+          unknownTaskCount: 0,
+          progressBadge: { visible: false, tone: 'muted', text: '' },
+          git: { badgeText: 'GH ✓', badgeTone: 'success' },
+          tasks: []
+        }]
+      };
+    };
+
+    const auxSandbox = {
+      document: auxDoc,
+      location: { search: `?token=${token}` },
+      URLSearchParams,
+      setInterval: () => 0,
+      prompt: () => '',
+      fetch: async (urlPath, init = {}) => {
+        if (urlPath === '/api/action') {
+          const body = JSON.parse(init.body || '{}');
+          sent.push(body);
+          if (body.type === 'set_task_archived' && body.conversationId === 'conv-u-last') {
+            archivedFlag = body.archived !== false;
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        return { ok: true, status: 200, json: async () => buildUnboundSnap() };
+      }
+    };
+
+    vm.runInNewContext(clientJs, auxSandbox);
+    await new Promise((r) => setTimeout(r, 25));
+
+    const cards = appDiv.querySelectorAll('section');
+    assert.equal(cards.length, 2);
+    assert.ok(cards[0].textContent.includes('无目录会话'), 'Unbound card must appear BEFORE folder cards');
+    assert.ok(cards[1].textContent.includes('demo'));
+    // Unbound card MUST have zero Git / ignore / project-override controls
+    const unboundBtnTexts = cards[0].querySelectorAll('button').map((b) => b.textContent);
+    assert.equal(unboundBtnTexts.includes('刷新 Git'), false);
+    assert.equal(unboundBtnTexts.includes('忽略项目'), false);
+    assert.equal(unboundBtnTexts.includes('✓ 标已完成'), false);
+
+    // Archive the final visible unbound task -> unbound card MUST stay visible with archived recovery section!
+    const archBtn = cards[0].querySelectorAll('button').find((b) => b.textContent === '归档');
+    assert.ok(archBtn);
+    archBtn.dispatch('click', { isTrusted: true });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(archivedFlag, true);
+
+    const cardsAfterArch = appDiv.querySelectorAll('section');
+    assert.equal(cardsAfterArch.length, 2, 'Unbound card must remain mounted when allTasks still contains archived tasks');
+    assert.ok(cardsAfterArch[0].textContent.includes('无目录会话'));
+    assert.ok(cardsAfterArch[0].textContent.includes('已归档任务 (1)'));
+
+    // Click 恢复显示 -> restores task back to visible unbound list
+    const restoreBtn = cardsAfterArch[0].querySelectorAll('button').find((b) => b.textContent === '恢复显示');
+    assert.ok(restoreBtn, 'Archived unbound task must expose 恢复显示 button');
+    restoreBtn.dispatch('click', { isTrusted: true });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(archivedFlag, false);
+    assert.equal(sent.at(-1).type, 'set_task_archived');
+    assert.equal(sent.at(-1).conversationId, 'conv-u-last');
+    assert.equal(sent.at(-1).archived, false);
+    assert.equal(appDiv.querySelectorAll('section')[0].textContent.includes('已归档任务'), false);
+  } finally {
+    await srv.close();
+  }
 });
