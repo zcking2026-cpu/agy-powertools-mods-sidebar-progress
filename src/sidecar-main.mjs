@@ -485,6 +485,9 @@ export async function startSidecar(opts = {}) {
       void handleAction(action).catch((err) => {
         appendDiagnostic({ code: 'cdp_action_unhandled_error', detail: err?.message || String(err) }, dataDir);
       });
+    },
+    onDiagnostic: (entry) => {
+      appendDiagnostic(entry, dataDir);
     }
   });
 

@@ -3,7 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decodeFileUri, displayNameFromWorkspacePath, normalizeWorkspaceKey } from './paths.mjs';
+import {
+  UNBOUND_WORKSPACE_KEY,
+  decodeFileUri,
+  displayNameFromWorkspacePath,
+  isValidConversationId,
+  normalizeWorkspaceKey
+} from './paths.mjs';
 
 export const TELEMETRY_BINDING_NAME = '__ptmodSpTelemetry';
 export const ACTION_BINDING_NAME = '__ptmodSpAction';
@@ -142,6 +148,7 @@ export function buildRendererPayload(headerMap, mappingRevision, fullSnap) {
   const projByKey = new Map((fullSnap?.projects || []).map((p) => [p.workspaceKey, p]));
   const headersByHid = {};
   for (const [hid, meta] of (headerMap || new Map()).entries()) {
+    if (!meta?.workspaceKey || meta.workspaceKey === UNBOUND_WORKSPACE_KEY) continue;
     const proj = projByKey.get(meta.workspaceKey);
     if (proj) headersByHid[hid] = proj;
   }
@@ -149,11 +156,14 @@ export function buildRendererPayload(headerMap, mappingRevision, fullSnap) {
     mappingRevision,
     settings: fullSnap?.settings || {},
     headersByHid,
-    tasksByConversationId: fullSnap?.tasksByConversationId || {}
+    unboundProject: fullSnap?.unboundProject || null,
+    tasksByConversationId: fullSnap?.tasksByConversationId || {},
+    conversationWorkspaceById: fullSnap?.conversationWorkspaceById || {}
   };
 }
 
 const ALLOWED_CDP_ACTIONS = new Set([
+  'navigate_conversation',
   'set_project_override',
   'clear_project_override',
   'set_task_override',
@@ -166,6 +176,16 @@ const ALLOWED_CDP_ACTIONS = new Set([
   'set_task_archived',
   'refresh_git',
   'update_settings'
+]);
+
+const TASK_CONV_ACTIONS = new Set([
+  'set_task_override',
+  'clear_task_override',
+  'set_task_steps',
+  'set_manual_status',
+  'set_manual_steps',
+  'clear_manual_override',
+  'set_task_archived'
 ]);
 
 const MUTATION_ONLY_KEYS = ['type', 'nonce', 'action', 'set_project_override', 'set_task_override'];
@@ -844,6 +864,107 @@ export const PAGE_WORLD_CLEANUP_EXPRESSION = `(() => {
   for (const n of nodes) n.removeAttribute('data-ptmod-sp-hid');
 })()`;
 
+/**
+ * One-shot, Sidecar-authorized Main-World SPA navigation expression.
+ * Evaluated strictly on the issuing Hub target after targetId + isolatedContextId + nonce + conversationLookup verification.
+ * Uses Antigravity's in-app TanStack Router ONLY — zero full-document reload fallback, zero persistent listener.
+ */
+export function buildNavigateConversationExpression(conversationId, projectId = '') {
+  const cidJson = JSON.stringify(String(conversationId || ''));
+  const pidJson = JSON.stringify(String(projectId || ''));
+  return `(async () => {
+  const cid = ${cidJson};
+  const pid = ${pidJson};
+  if (!cid) return { ok: false, confirmed: false, method: 'none', reason: 'invalid_conversation_id' };
+
+  function resolveCommittedFiber(fiber) {
+    if (!fiber || typeof fiber !== 'object') return null;
+    if (!fiber.alternate || typeof fiber.alternate !== 'object') return fiber;
+    const findRoot = (start) => {
+      let cur = start;
+      for (let i = 0; cur && i < 200; i++, cur = cur.return) {
+        if (cur.tag === 3 && cur.stateNode && typeof cur.stateNode === 'object' && cur.stateNode.current) {
+          return cur;
+        }
+      }
+      return null;
+    };
+    const rootA = findRoot(fiber);
+    if (rootA) return rootA.stateNode.current === rootA ? fiber : fiber.alternate;
+    const rootB = findRoot(fiber.alternate);
+    if (rootB) return rootB.stateNode.current === rootB ? fiber.alternate : fiber;
+    return fiber;
+  }
+
+  function fiberOf(el) {
+    if (!el || typeof el !== 'object') return null;
+    const keys = Object.keys(el);
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].startsWith('__reactFiber$') || keys[i].startsWith('__reactInternalInstance$')) {
+        return resolveCommittedFiber(el[keys[i]]);
+      }
+    }
+    return null;
+  }
+
+  function providersOf(el) {
+    const out = [];
+    for (let node = fiberOf(el); node; node = node.return) {
+      if (node.tag === 10 && node.memoizedProps && node.memoizedProps.value !== undefined) {
+        out.push(node.memoizedProps.value);
+      }
+    }
+    return out;
+  }
+
+  function isTanStackRouter(v) {
+    return Boolean(v && typeof v === 'object' && typeof v.navigate === 'function' && typeof v.buildRouteTree === 'function');
+  }
+
+  function findTanStackRouter() {
+    const seeds = [
+      document.querySelector('[aria-label="Message input"],[data-agy-original-aria-label="Message input"]'),
+      document.querySelector('a[href="/customizations"]'),
+      document.querySelector('#root')?.firstElementChild,
+      document.body?.firstElementChild
+    ];
+    const visited = new Set();
+    for (const seed of seeds) {
+      if (!seed || visited.has(seed)) continue;
+      visited.add(seed);
+      for (const v of providersOf(seed)) {
+        if (isTanStackRouter(v)) return v;
+        if (v && isTanStackRouter(v.router)) return v.router;
+      }
+    }
+    return null;
+  }
+
+  const router = findTanStackRouter();
+  if (!router) {
+    return { ok: false, confirmed: false, method: 'none', reason: 'spa_router_unavailable' };
+  }
+
+  try {
+    const navOpts = pid
+      ? { to: '/c/$cascadeId', params: { cascadeId: cid }, search: { project: pid } }
+      : { to: '/c/$cascadeId', params: { cascadeId: cid } };
+    await router.navigate(navOpts);
+    const curPath = String((typeof location !== 'undefined' && location && location.pathname) || '');
+    const confirmed = curPath === ('/c/' + encodeURIComponent(cid)) || curPath === ('/c/' + cid);
+    return { ok: true, confirmed, method: 'tanstack_router' };
+  } catch (err) {
+    return {
+      ok: false,
+      confirmed: false,
+      method: 'none',
+      reason: 'navigate_error',
+      detail: String(err && err.message ? err.message : err || '').slice(0, 180)
+    };
+  }
+})()`;
+}
+
 export function resolveHeaderIdentities(probeHeaders, conversationToWorkspace = {}, platform = process.platform, knownProjects = []) {
   const providerByProjectId = new Map();
   for (const p of knownProjects || []) {
@@ -1051,7 +1172,8 @@ export function createBindingActionRouter({
   getMappingRevision = null,
   resolveHid,
   resolveConversation,
-  onValidAction
+  onValidAction,
+  onNavigate = null
 }) {
   return {
     handleBindingCall({ targetId, executionContextId, payload }) {
@@ -1068,7 +1190,24 @@ export function createBindingActionRouter({
 
       if (!ALLOWED_CDP_ACTIONS.has(msg.type)) return false;
 
+      if (msg.type === 'navigate_conversation') {
+        const cid = typeof msg.conversationId === 'string' ? msg.conversationId.trim() : '';
+        const expectedKey = typeof msg.expectedWorkspaceKey === 'string' ? msg.expectedWorkspaceKey.trim() : '';
+        if (!cid || !isValidConversationId(cid) || !expectedKey) return false;
+        const hit = resolveConversation?.(cid);
+        if (!hit || hit.workspaceKey !== expectedKey) return false;
+        onNavigate?.({
+          type: 'navigate_conversation',
+          targetId: expectedTargetId,
+          conversationId: cid,
+          projectId: String(hit.projectId || ''),
+          workspaceKey: hit.workspaceKey
+        });
+        return true;
+      }
+
       let workspacePath = '';
+      let workspaceKey = '';
       if (msg.type !== 'update_settings') {
         const expectedKey = typeof msg.expectedWorkspaceKey === 'string' ? msg.expectedWorkspaceKey.trim() : '';
         if (!expectedKey) return false;
@@ -1080,12 +1219,25 @@ export function createBindingActionRouter({
             }
           }
           const hit = resolveHid?.(msg.hid);
-          if (!hit?.workspacePath || hit.workspaceKey !== expectedKey) return false;
+          if (!hit?.workspacePath || hit.workspaceKey === UNBOUND_WORKSPACE_KEY || hit.workspaceKey !== expectedKey) {
+            return false;
+          }
           workspacePath = hit.workspacePath;
+          workspaceKey = hit.workspaceKey;
         } else if (msg.conversationId) {
-          const hit = resolveConversation?.(msg.conversationId);
-          if (!hit?.workspacePath || hit.workspaceKey !== expectedKey) return false;
-          workspacePath = hit.workspacePath;
+          const cid = typeof msg.conversationId === 'string' ? msg.conversationId.trim() : '';
+          if (!cid || !isValidConversationId(cid)) return false;
+          const hit = resolveConversation?.(cid);
+          if (!hit || hit.workspaceKey !== expectedKey) return false;
+          if (hit.workspaceKey === UNBOUND_WORKSPACE_KEY) {
+            if (!TASK_CONV_ACTIONS.has(msg.type)) return false;
+            workspaceKey = UNBOUND_WORKSPACE_KEY;
+            workspacePath = '';
+          } else {
+            if (!hit.workspacePath) return false;
+            workspaceKey = hit.workspaceKey;
+            workspacePath = hit.workspacePath;
+          }
         } else {
           return false;
         }
@@ -1094,6 +1246,7 @@ export function createBindingActionRouter({
       const sanitized = {
         type: msg.type,
         workspacePath,
+        ...(workspaceKey ? { workspaceKey } : {}),
         ...(msg.conversationId ? { conversationId: String(msg.conversationId) } : {}),
         ...(msg.taskKey ? { taskKey: String(msg.taskKey) } : {}),
         ...(msg.status ? { status: String(msg.status) } : {}),
@@ -1277,6 +1430,7 @@ export function createCdpController({
   onTargetDisconnected,
   onAction,
   onStatusChange,
+  onDiagnostic = null,
   pollIntervalMs = 5000,
   heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS
 } = {}) {
@@ -1411,7 +1565,42 @@ export function createCdpController({
       getMappingRevision: () => entry.mappingRevision,
       resolveHid: (hid) => entry.headerMap.get(hid) || null,
       resolveConversation: (cid) => resolveWorkspaceForConversation?.(cid) || null,
-      onValidAction: (act) => onAction?.(act)
+      onValidAction: (act) => onAction?.(act),
+      onNavigate: (nav) => {
+        void (async () => {
+          if (attached.get(target.id) !== entry) return;
+          try {
+            const evalRes = await entry.client.send('Runtime.evaluate', {
+              expression: buildNavigateConversationExpression(nav.conversationId, nav.projectId),
+              returnByValue: true,
+              awaitPromise: true
+            });
+            const val = evalRes?.result?.value;
+            if (!val?.ok) {
+              onDiagnostic?.({
+                code: 'cdp_navigate_failed',
+                targetId: target.id,
+                conversationId: nav.conversationId,
+                reason: String(val?.reason || evalRes?.exceptionDetails?.text || 'unknown')
+              });
+            } else if (!val.confirmed) {
+              onDiagnostic?.({
+                code: 'cdp_navigate_unconfirmed',
+                targetId: target.id,
+                conversationId: nav.conversationId,
+                method: String(val.method || '')
+              });
+            }
+          } catch (err) {
+            onDiagnostic?.({
+              code: 'cdp_navigate_error',
+              targetId: target.id,
+              conversationId: nav.conversationId,
+              detail: err?.message || String(err)
+            });
+          }
+        })();
+      }
     });
 
     client.onEvent((msg) => {

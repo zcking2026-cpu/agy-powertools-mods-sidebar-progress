@@ -12,6 +12,7 @@ import {
   HEARTBEAT_TTL_MS,
   PAGE_WORLD_OBSERVER_EXPRESSION,
   TELEMETRY_BINDING_NAME,
+  buildNavigateConversationExpression,
   buildPageWorldObserverExpression,
   buildRendererPayload,
   computeStableHeaderHid,
@@ -3198,4 +3199,263 @@ test('unbound conversations aggregate across disk fallback, multi-Hub upgrade, a
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(realDir, { recursive: true, force: true });
   }
+});
+
+test('buildRendererPayload, createBindingActionRouter, and buildNavigateConversationExpression enforce SPA-only navigation and unbound task routing', async () => {
+  // 1. buildRendererPayload passes unboundProject & conversationWorkspaceById through
+  const fakeUnbound = {
+    workspaceKey: UNBOUND_WORKSPACE_KEY,
+    workspacePath: '',
+    displayName: '无目录会话',
+    isUnbound: true,
+    totalVisibleTasks: 1,
+    completedTaskCount: 0,
+    remainingTaskCount: 1,
+    unknownTaskCount: 0,
+    headlineStatus: 'interrupted',
+    compactProgress: { visible: true, tone: 'warning', text: '0/1', dotTone: 'warning' },
+    git: null,
+    compactGit: { visible: false, tone: 'muted', iconKind: 'none', text: '' },
+    tasks: [{ conversationId: 'conv-u1', title: 'Unbound 1', effectiveStatus: 'interrupted', workspaceKey: UNBOUND_WORKSPACE_KEY }],
+    allTasks: [{ conversationId: 'conv-u1', title: 'Unbound 1', effectiveStatus: 'interrupted', workspaceKey: UNBOUND_WORKSPACE_KEY }]
+  };
+  const payload = buildRendererPayload(new Map(), 4, {
+    settings: { showUnboundBox: true, autoCollapseCompletedProjects: true },
+    projects: [],
+    unboundProject: fakeUnbound,
+    tasksByConversationId: { 'conv-u1': fakeUnbound.tasks[0] },
+    conversationWorkspaceById: { 'conv-u1': UNBOUND_WORKSPACE_KEY, 'conv-arch-folder': 'd:/p/demo' }
+  });
+  assert.equal(payload.unboundProject.displayName, '无目录会话');
+  assert.equal(payload.unboundProject.tasks.length, 1);
+  assert.equal(payload.conversationWorkspaceById['conv-arch-folder'], 'd:/p/demo');
+  assert.equal(payload.conversationWorkspaceById['conv-u1'], UNBOUND_WORKSPACE_KEY);
+
+  // 2. createBindingActionRouter validates navigate_conversation & unbound task actions strictly
+  const navigated = [];
+  const validActions = [];
+  const router = createBindingActionRouter({
+    expectedTargetId: 'hub-1',
+    expectedContextId: 77,
+    expectedNonce: 'nonce-spa-123',
+    getMappingRevision: () => 4,
+    resolveHid: (hid) => (hid === 'hid-bad' ? { workspaceKey: UNBOUND_WORKSPACE_KEY, workspacePath: '' } : null),
+    resolveConversation: (cid) => {
+      if (cid === 'conv-u1') return { workspaceKey: UNBOUND_WORKSPACE_KEY, workspacePath: '', projectId: 'pg-42' };
+      if (cid === 'conv-u-disk') return { workspaceKey: UNBOUND_WORKSPACE_KEY, workspacePath: '', projectId: '' };
+      if (cid === 'conv-real') return { workspaceKey: 'd:/p/demo', workspacePath: 'D:\\p\\demo', projectId: 'proj-9' };
+      return null;
+    },
+    onNavigate: (nav) => navigated.push(nav),
+    onValidAction: (act) => validActions.push(act)
+  });
+
+  // Valid unbound navigate_conversation -> calls onNavigate only
+  assert.equal(router.handleBindingCall({
+    targetId: 'hub-1',
+    executionContextId: 77,
+    payload: JSON.stringify({
+      type: 'navigate_conversation',
+      conversationId: 'conv-u1',
+      expectedWorkspaceKey: UNBOUND_WORKSPACE_KEY,
+      nonce: 'nonce-spa-123'
+    })
+  }), true);
+  assert.equal(navigated.length, 1);
+  assert.deepEqual(navigated[0], {
+    type: 'navigate_conversation',
+    targetId: 'hub-1',
+    conversationId: 'conv-u1',
+    projectId: 'pg-42',
+    workspaceKey: UNBOUND_WORKSPACE_KEY
+  });
+  assert.equal(validActions.length, 0);
+
+  // Valid disk-only unbound navigate_conversation without projectId
+  assert.equal(router.handleBindingCall({
+    targetId: 'hub-1',
+    executionContextId: 77,
+    payload: JSON.stringify({
+      type: 'navigate_conversation',
+      conversationId: 'conv-u-disk',
+      expectedWorkspaceKey: UNBOUND_WORKSPACE_KEY,
+      nonce: 'nonce-spa-123'
+    })
+  }), true);
+  assert.equal(navigated[1].projectId, '');
+
+  // Reject forged nonce, wrong target/context, invalid conversationId, mismatched workspace, unknown ID
+  for (const badCall of [
+    { targetId: 'hub-other', executionContextId: 77, payload: JSON.stringify({ type: 'navigate_conversation', conversationId: 'conv-u1', expectedWorkspaceKey: UNBOUND_WORKSPACE_KEY, nonce: 'nonce-spa-123' }) },
+    { targetId: 'hub-1', executionContextId: 99, payload: JSON.stringify({ type: 'navigate_conversation', conversationId: 'conv-u1', expectedWorkspaceKey: UNBOUND_WORKSPACE_KEY, nonce: 'nonce-spa-123' }) },
+    { targetId: 'hub-1', executionContextId: 77, payload: JSON.stringify({ type: 'navigate_conversation', conversationId: 'conv-u1', expectedWorkspaceKey: UNBOUND_WORKSPACE_KEY, nonce: 'wrong-nonce-1' }) },
+    { targetId: 'hub-1', executionContextId: 77, payload: JSON.stringify({ type: 'navigate_conversation', conversationId: '../evil', expectedWorkspaceKey: UNBOUND_WORKSPACE_KEY, nonce: 'nonce-spa-123' }) },
+    { targetId: 'hub-1', executionContextId: 77, payload: JSON.stringify({ type: 'navigate_conversation', conversationId: 'conv-u1', expectedWorkspaceKey: 'd:/p/demo', nonce: 'nonce-spa-123' }) },
+    { targetId: 'hub-1', executionContextId: 77, payload: JSON.stringify({ type: 'navigate_conversation', conversationId: 'conv-unknown', expectedWorkspaceKey: UNBOUND_WORKSPACE_KEY, nonce: 'nonce-spa-123' }) }
+  ]) {
+    assert.equal(router.handleBindingCall(badCall), false);
+  }
+  assert.equal(navigated.length, 2);
+
+  // Unbound task override & archive actions succeed with workspaceKey='__unbound__', workspacePath=''
+  assert.equal(router.handleBindingCall({
+    targetId: 'hub-1',
+    executionContextId: 77,
+    payload: JSON.stringify({
+      type: 'set_task_override',
+      conversationId: 'conv-u1',
+      expectedWorkspaceKey: UNBOUND_WORKSPACE_KEY,
+      status: 'completed',
+      currentTotalSteps: 2,
+      nonce: 'nonce-spa-123'
+    })
+  }), true);
+  assert.equal(router.handleBindingCall({
+    targetId: 'hub-1',
+    executionContextId: 77,
+    payload: JSON.stringify({
+      type: 'set_task_archived',
+      conversationId: 'conv-u1',
+      expectedWorkspaceKey: UNBOUND_WORKSPACE_KEY,
+      archived: true,
+      nonce: 'nonce-spa-123'
+    })
+  }), true);
+  assert.equal(validActions.length, 2);
+  assert.equal(validActions[0].workspaceKey, UNBOUND_WORKSPACE_KEY);
+  assert.equal(validActions[0].workspacePath, '');
+  assert.equal(validActions[1].workspaceKey, UNBOUND_WORKSPACE_KEY);
+
+  // Header/workspace actions on empty workspacePath or UNBOUND_WORKSPACE_KEY stay rejected
+  assert.equal(router.handleBindingCall({
+    targetId: 'hub-1',
+    executionContextId: 77,
+    payload: JSON.stringify({
+      type: 'set_project_override',
+      hid: 'hid-bad',
+      mappingRevision: 4,
+      expectedWorkspaceKey: UNBOUND_WORKSPACE_KEY,
+      status: 'completed',
+      nonce: 'nonce-spa-123'
+    })
+  }), false);
+  assert.equal(router.handleBindingCall({
+    targetId: 'hub-1',
+    executionContextId: 77,
+    payload: JSON.stringify({
+      type: 'refresh_git',
+      conversationId: 'conv-u1',
+      expectedWorkspaceKey: UNBOUND_WORKSPACE_KEY,
+      nonce: 'nonce-spa-123'
+    })
+  }), false);
+
+  // 3. buildNavigateConversationExpression invokes TanStack Router only, checks confirmed pathname, and never reloads
+  async function runNavExpr(cid, pid, routerObj) {
+    let assignCalls = 0;
+    let pushStateCalls = 0;
+    let anchorClicks = 0;
+    const fakeAnchor = {
+      getAttribute: () => `/c/${cid}`,
+      click: () => { anchorClicks++; }
+    };
+    const rootEl = routerObj
+      ? {
+          __reactFiber$nav: {
+            tag: 10,
+            memoizedProps: { value: routerObj },
+            return: null
+          }
+        }
+      : { __reactFiber$nav: { tag: 10, memoizedProps: { value: {} }, return: null } };
+    const loc = {
+      pathname: '/c/other',
+      assign: () => { assignCalls++; }
+    };
+    const sandbox = {
+      document: {
+        body: { firstElementChild: rootEl },
+        querySelector: (sel) => (sel.includes('a[href') ? fakeAnchor : rootEl),
+        querySelectorAll: () => [fakeAnchor]
+      },
+      location: loc,
+      history: { pushState: () => { pushStateCalls++; } },
+      encodeURIComponent,
+      Object,
+      String,
+      Boolean,
+      Promise
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    const expr = buildNavigateConversationExpression(cid, pid);
+    const res = await vm.runInNewContext(expr, sandbox);
+    return { res, assignCalls, pushStateCalls, anchorClicks, loc };
+  }
+
+  // 3a. Confirmed transition with projectId
+  let capturedOpts = null;
+  let assign1 = 0;
+  let push1 = 0;
+  const loc1 = { pathname: '/c/old', assign: () => { assign1++; } };
+  const sb1 = {
+    document: {
+      body: { firstElementChild: { __reactFiber$nav: { tag: 10, memoizedProps: { value: {
+        buildRouteTree: () => {},
+        navigate: async (opts) => { capturedOpts = opts; loc1.pathname = `/c/${opts.params.cascadeId}`; }
+      } }, return: null } } },
+      querySelector: () => null
+    },
+    location: loc1,
+    history: { pushState: () => { push1++; } },
+    encodeURIComponent,
+    Object,
+    String,
+    Boolean,
+    Promise
+  };
+  sb1.window = sb1;
+  sb1.globalThis = sb1;
+  const resConfirmed = JSON.parse(JSON.stringify(await vm.runInNewContext(buildNavigateConversationExpression('conv-u1', 'pg-42'), sb1)));
+  assert.deepEqual(resConfirmed, { ok: true, confirmed: true, method: 'tanstack_router' });
+  assert.deepEqual(JSON.parse(JSON.stringify(capturedOpts)), { to: '/c/$cascadeId', params: { cascadeId: 'conv-u1' }, search: { project: 'pg-42' } });
+  assert.equal(assign1, 0);
+  assert.equal(push1, 0);
+
+  // 3b. Disk-only row without projectId omits search; fulfilled promise without pathname change -> confirmed: false
+  let capturedNoPid = null;
+  const unconfirmed = await runNavExpr('conv-u-disk', '', {
+    buildRouteTree: () => {},
+    navigate: async (opts) => { capturedNoPid = opts; }
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(capturedNoPid)), { to: '/c/$cascadeId', params: { cascadeId: 'conv-u-disk' } });
+  assert.deepEqual(JSON.parse(JSON.stringify(unconfirmed.res)), { ok: true, confirmed: false, method: 'tanstack_router' });
+  assert.equal(unconfirmed.assignCalls, 0);
+  assert.equal(unconfirmed.pushStateCalls, 0);
+  assert.equal(unconfirmed.anchorClicks, 0);
+
+  // 3c. Missing TanStack Router -> recoverable failure, zero reload / anchor click / pushState
+  const missing = await runNavExpr('conv-u1', '', null);
+  assert.deepEqual(JSON.parse(JSON.stringify(missing.res)), { ok: false, confirmed: false, method: 'none', reason: 'spa_router_unavailable' });
+  assert.equal(missing.assignCalls, 0);
+  assert.equal(missing.pushStateCalls, 0);
+  assert.equal(missing.anchorClicks, 0);
+
+  // 3d. Throwing navigate() -> recoverable navigate_error, zero reload
+  const errored = await runNavExpr('conv-u1', '', {
+    buildRouteTree: () => {},
+    navigate: async () => { throw new Error('router rejected'); }
+  });
+  assert.equal(errored.res.ok, false);
+  assert.equal(errored.res.confirmed, false);
+  assert.equal(errored.res.method, 'none');
+  assert.equal(errored.res.reason, 'navigate_error');
+  assert.equal(errored.assignCalls, 0);
+  assert.equal(errored.pushStateCalls, 0);
+  assert.equal(errored.anchorClicks, 0);
+
+  // 4. Persistent Page-World observer stays 100% read-only (zero nonces / command listeners / navigation hooks)
+  assert.equal(PAGE_WORLD_OBSERVER_EXPRESSION.includes(ACTION_BINDING_NAME), false);
+  assert.equal(PAGE_WORLD_OBSERVER_EXPRESSION.includes('CustomEvent'), false);
+  assert.equal(PAGE_WORLD_OBSERVER_EXPRESSION.includes('navigate_conversation'), false);
 });
