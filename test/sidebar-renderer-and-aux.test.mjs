@@ -116,6 +116,20 @@ class MockElement {
   get firstElementChild() {
     return this.children.find((c) => c.tagName !== '#TEXT') || null;
   }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.children.indexOf(this);
+    return idx >= 0 && idx + 1 < this.parentNode.children.length ? this.parentNode.children[idx + 1] : null;
+  }
+  get nextElementSibling() {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx < 0) return null;
+    for (let i = idx + 1; i < this.parentNode.children.length; i++) {
+      if (this.parentNode.children[i].tagName !== '#TEXT') return this.parentNode.children[i];
+    }
+    return null;
+  }
   removeChild(child) {
     const idx = this.children.indexOf(child);
     if (idx !== -1) {
@@ -149,8 +163,14 @@ class MockElement {
     this.listeners.set(type, list.filter((f) => f !== fn));
   }
   dispatch(type, ev = {}) {
-    const event = { target: this, stopPropagation() {}, preventDefault() {}, ...ev };
+    const event = { type, target: this, stopPropagation() {}, preventDefault() {}, ...ev };
     for (const fn of [...(this.listeners.get(type) || [])]) fn(event);
+  }
+  click(ev = {}) {
+    const event = { type: 'click', target: this, isTrusted: false, stopPropagation() {}, preventDefault() {}, ...ev };
+    this.doc?._dispatchCapture?.('click', event);
+    for (const fn of [...(this.listeners.get('click') || [])]) fn(event);
+    this.doc?._dispatchBubble?.('click', event);
   }
   getBoundingClientRect() { return { left: 0, right: 240, top: 40, bottom: 64 }; }
   _matchesSingle(part) {
@@ -168,6 +188,10 @@ class MockElement {
       const k = inner.slice(0, eq);
       const v = inner.slice(eq + 1).replace(/^"|"$/g, '');
       return this.getAttribute(k) === v;
+    }
+    if (sel.startsWith('.') && sel.includes('[')) {
+      const idx = sel.indexOf('[');
+      return this._matchesSingle(sel.slice(0, idx)) && this._matchesSingle(sel.slice(idx));
     }
     if (sel.startsWith('.')) {
       const cls = String(this.getAttribute('class') || '').split(/\s+/);
@@ -231,6 +255,8 @@ class MockDocument {
     this.head = new MockElement('head', this);
     this.body = new MockElement('body', this);
     this.listeners = new Map();
+    this.captureListeners = new Map();
+    this.location = { pathname: '/' };
   }
   createElement(tag) { return new MockElement(tag, this); }
   createElementNS(ns, tag) { return new MockElement(tag, this, ns); }
@@ -252,14 +278,24 @@ class MockDocument {
   querySelector(sel) {
     return this.querySelectorAll(sel)[0] || null;
   }
-  addEventListener(type, fn) {
-    const list = this.listeners.get(type) || [];
+  addEventListener(type, fn, opts) {
+    const capture = opts === true || Boolean(opts && typeof opts === 'object' && opts.capture);
+    const map = capture ? this.captureListeners : this.listeners;
+    const list = map.get(type) || [];
     list.push(fn);
-    this.listeners.set(type, list);
+    map.set(type, list);
   }
-  removeEventListener(type, fn) {
-    const list = this.listeners.get(type) || [];
-    this.listeners.set(type, list.filter((f) => f !== fn));
+  removeEventListener(type, fn, opts) {
+    const capture = opts === true || Boolean(opts && typeof opts === 'object' && opts.capture);
+    const map = capture ? this.captureListeners : this.listeners;
+    const list = map.get(type) || [];
+    map.set(type, list.filter((f) => f !== fn));
+  }
+  _dispatchCapture(type, ev) {
+    for (const fn of [...(this.captureListeners.get(type) || [])]) fn(ev);
+  }
+  _dispatchBubble(type, ev) {
+    for (const fn of [...(this.listeners.get(type) || [])]) fn(ev);
   }
 }
 
@@ -3458,4 +3494,398 @@ test('buildRendererPayload, createBindingActionRouter, and buildNavigateConversa
   assert.equal(PAGE_WORLD_OBSERVER_EXPRESSION.includes(ACTION_BINDING_NAME), false);
   assert.equal(PAGE_WORLD_OBSERVER_EXPRESSION.includes('CustomEvent'), false);
   assert.equal(PAGE_WORLD_OBSERVER_EXPRESSION.includes('navigate_conversation'), false);
+});
+
+test('sidebar renderer mounts collapsible scrollable unbound top box above folder list, preserves popovers in place, and coexists with agy-powertools', () => {
+  const doc = new MockDocument();
+  doc.location.pathname = '/c/conv-u-new';
+  const nav = doc.createElement('nav');
+  nav.setAttribute('role', 'navigation');
+  nav.setAttribute('aria-label', 'Sidebar');
+  const navItems = doc.createElement('div');
+  navItems.setAttribute('data-testid', 'sidebar-navigation-items');
+  const runningGroup = doc.createElement('div');
+  runningGroup.setAttribute('data-agy-powertools-root', 'sidebar-running-group');
+  const convList = doc.createElement('div');
+  convList.setAttribute('data-testid', 'conversation-list-sidebar');
+  nav.appendChild(navItems);
+  nav.appendChild(runningGroup);
+  nav.appendChild(convList);
+  doc.body.appendChild(nav);
+
+  const sent = [];
+  const renderer = createSidebarRenderer(doc, {
+    sendAction: (a) => sent.push(a),
+    globalObj: {},
+    heartbeatTtlMs: 0
+  });
+
+  const tNew = {
+    conversationId: 'conv-u-new',
+    taskKey: 'conv-u-new',
+    title: 'Active Interrupted Chat',
+    workspaceKey: UNBOUND_WORKSPACE_KEY,
+    workspacePath: '',
+    effectiveStatus: 'interrupted',
+    completedSteps: 2,
+    totalSteps: 5,
+    remainingSteps: 3,
+    skippedSteps: 0,
+    updatedAtMs: 9000,
+    badge: { visible: true, tone: 'warning', icon: '⏸', text: '⏸ 2/5 剩3' },
+    compactStep: { visible: true, tone: 'warning', text: '2/5' }
+  };
+  const tOld = {
+    conversationId: 'conv-u-old',
+    taskKey: 'conv-u-old',
+    title: 'Older Completed Chat',
+    workspaceKey: UNBOUND_WORKSPACE_KEY,
+    workspacePath: '',
+    effectiveStatus: 'completed',
+    completedSteps: 3,
+    totalSteps: 3,
+    remainingSteps: 0,
+    skippedSteps: 0,
+    updatedAtMs: 5000,
+    badge: { visible: true, tone: 'success', icon: '✓', text: '✓' },
+    compactStep: { visible: false, tone: 'muted', text: '' }
+  };
+
+  const makeSnap = (tasks, opts = {}) => ({
+    mappingRevision: 1,
+    settings: {
+      showConversationBadges: true,
+      tintSidebarRows: true,
+      replaceNativeIcons: true,
+      showUnboundBox: opts.showUnboundBox ?? true,
+      autoCollapseCompletedProjects: true
+    },
+    headersByHid: {},
+    unboundProject: {
+      workspaceKey: UNBOUND_WORKSPACE_KEY,
+      workspacePath: '',
+      displayName: '无目录会话',
+      isUnbound: true,
+      totalVisibleTasks: tasks.length,
+      completedTaskCount: tasks.filter((t) => t.effectiveStatus === 'completed').length,
+      remainingTaskCount: tasks.filter((t) => t.effectiveStatus !== 'completed').length,
+      unknownTaskCount: 0,
+      headlineStatus: tasks.some((t) => t.effectiveStatus === 'interrupted') ? 'interrupted' : (tasks.length ? 'completed' : 'idle'),
+      compactProgress: { visible: tasks.length > 0, tone: 'warning', text: '1/2', dotTone: 'warning' },
+      git: null,
+      compactGit: { visible: false, tone: 'muted', iconKind: 'none', text: '' },
+      tasks,
+      allTasks: tasks
+    },
+    tasksByConversationId: Object.fromEntries(tasks.map((t) => [t.conversationId, t])),
+    conversationWorkspaceById: Object.fromEntries(tasks.map((t) => [t.conversationId, UNBOUND_WORKSPACE_KEY]))
+  });
+
+  renderer.applySnapshot(makeSnap([tNew, tOld]));
+
+  // Mounted directly before [data-testid="conversation-list-sidebar"] while preserving agy-powertools running group
+  const box = nav.querySelector('[data-ptmod-sp-role="unbound-box"]');
+  assert.ok(box, 'Unbound box must mount');
+  assert.equal(nav.children.indexOf(runningGroup), 1);
+  assert.equal(nav.children.indexOf(box), 2);
+  assert.equal(nav.children.indexOf(convList), 3);
+
+  // Header & bounded scrollable body
+  const headBtn = box.querySelector('[data-ptmod-sp-role="unbound-toggle"]');
+  assert.ok(headBtn);
+  assert.equal(headBtn.getAttribute('aria-expanded'), 'true');
+  assert.ok(headBtn.textContent.includes('无目录会话'));
+  assert.ok(headBtn.textContent.includes('1/2'));
+  const listEl = box.querySelector('.ptmod-sp-unbound-list');
+  assert.ok(listEl);
+
+  const rows = box.querySelectorAll('[data-ptmod-sp-unbound-row="true"]');
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].getAttribute('data-ptmod-sp-conv-id'), 'conv-u-new');
+  assert.equal(rows[0].getAttribute('data-ptmod-sp-active'), 'true');
+  assert.equal(rows[0].getAttribute('aria-current'), 'page');
+  assert.equal(rows[0].getAttribute('data-ptmod-sp-task-status'), 'interrupted');
+  assert.equal(rows[1].getAttribute('data-ptmod-sp-conv-id'), 'conv-u-old');
+  assert.equal(rows[1].getAttribute('data-ptmod-sp-active'), null);
+
+  // Untrusted row click ignored; trusted row click dispatches navigate_conversation
+  rows[1].dispatch('click', { isTrusted: false });
+  assert.equal(sent.length, 0);
+  rows[1].dispatch('click', { isTrusted: true });
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0], {
+    type: 'navigate_conversation',
+    conversationId: 'conv-u-old',
+    expectedWorkspaceKey: UNBOUND_WORKSPACE_KEY
+  });
+
+  // Trailing step trigger opens popover that survives unrelated snapshots via in-place reconciliation + data-ptmod-sp-conv-id
+  const stepTrigger = rows[0].querySelector('.ptmod-sp-step');
+  assert.ok(stepTrigger);
+  stepTrigger.dispatch('click', { isTrusted: true });
+  const popBefore = doc.body.querySelector('.ptmod-sp-float[data-ptmod-sp-popover="true"]');
+  assert.ok(popBefore, 'Task popover must open from unbound row');
+  const originalRow0Ref = rows[0];
+
+  // Re-apply snapshot with unrelated change (tOld updated) -> row0 reused in place and popover stays mounted!
+  renderer.applySnapshot(makeSnap([tNew, { ...tOld, title: 'Updated Older Chat' }]));
+  assert.equal(box.querySelectorAll('[data-ptmod-sp-unbound-row="true"]')[0], originalRow0Ref);
+  assert.ok(doc.body.querySelector('.ptmod-sp-float[data-ptmod-sp-popover="true"]'), 'Popover must remain open across unrelated snapshot');
+
+  // Archiving conv-u-new removes it from tasksByConversationId & unboundProject.tasks -> closes popover immediately
+  renderer.applySnapshot(makeSnap([tOld]));
+  assert.equal(doc.body.querySelector('.ptmod-sp-float[data-ptmod-sp-popover="true"]'), null);
+
+  // Collapse toggle collapses/expands the box per session
+  headBtn.dispatch('click', { isTrusted: true });
+  assert.equal(headBtn.getAttribute('aria-expanded'), 'false');
+  assert.equal(box.getAttribute('data-ptmod-sp-collapsed'), 'true');
+  headBtn.dispatch('click', { isTrusted: true });
+  assert.equal(headBtn.getAttribute('aria-expanded'), 'true');
+
+  // Turning showUnboundBox off or emptying tasks removes the box cleanly
+  renderer.applySnapshot(makeSnap([tOld], { showUnboundBox: false }));
+  assert.equal(nav.querySelector('[data-ptmod-sp-role="unbound-box"]'), null);
+  renderer.applySnapshot(makeSnap([tOld], { showUnboundBox: true }));
+  assert.ok(nav.querySelector('[data-ptmod-sp-role="unbound-box"]'));
+  renderer.applySnapshot(makeSnap([]));
+  assert.equal(nav.querySelector('[data-ptmod-sp-role="unbound-box"]'), null);
+
+  // Restore & dispose cleans everything
+  renderer.applySnapshot(makeSnap([tOld], { showUnboundBox: true }));
+  assert.ok(nav.querySelector('[data-ptmod-sp-role="unbound-box"]'));
+  renderer.dispose();
+  assert.equal(nav.querySelector('[data-ptmod-sp-role="unbound-box"]'), null);
+  assert.equal(doc.getElementById('ptmod-sp-style'), null);
+});
+
+test('guarded auto-collapse collapses completed projects, honors confirmed manual expand, ignores nested buttons, handles F-005 same-node recycling, and protects active archived chats', async () => {
+  const doc = new MockDocument();
+  const observers = [];
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; this.active = false; }
+    observe() { this.active = true; observers.push(this); }
+    disconnect() { this.active = false; }
+  }
+  doc._notifyMutation = (rec) => {
+    for (const o of observers) {
+      if (o.active) o.cb([rec]);
+    }
+  };
+
+  const nav = doc.createElement('nav');
+  nav.setAttribute('role', 'navigation');
+  nav.setAttribute('aria-label', 'Sidebar');
+  const convList = doc.createElement('div');
+  convList.setAttribute('data-testid', 'conversation-list-sidebar');
+  nav.appendChild(convList);
+  doc.body.appendChild(nav);
+
+  function addHeader(hid, expanded = true, { stuck = false } = {}) {
+    const container = doc.createElement('div');
+    container.setAttribute('data-testid', 'project-header-container');
+    const header = doc.createElement('div');
+    header.setAttribute('data-testid', 'project-header');
+    header.setAttribute('data-ptmod-sp-hid', hid);
+    header.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    const menuBtn = doc.createElement('button');
+    menuBtn.setAttribute('type', 'button');
+    menuBtn.textContent = '⋮';
+    header.appendChild(menuBtn);
+    let clicks = 0;
+    header.addEventListener('click', (ev) => {
+      if (ev.target === menuBtn) return;
+      clicks++;
+      if (!stuck) {
+        const cur = header.getAttribute('aria-expanded') === 'true';
+        header.setAttribute('aria-expanded', cur ? 'false' : 'true');
+      }
+    });
+    container.appendChild(header);
+    convList.appendChild(container);
+    return { container, header, menuBtn, getClicks: () => clicks };
+  }
+
+  const hDone = addHeader('h-done', true);
+  const hOverrideDone = addHeader('h-ov-done', true);
+  const hWip = addHeader('h-wip', true);
+  const hActiveArch = addHeader('h-active-arch', true);
+  const hStuck = addHeader('h-stuck', true, { stuck: true });
+
+  // Active route is a PLUGIN-ARCHIVED conversation inside d:/p/active-arch (absent from tasksByConversationId!)
+  doc.location.pathname = '/c/conv-arch-viewed';
+
+  const renderer = createSidebarRenderer(doc, {
+    sendAction: () => {},
+    globalObj: { MutationObserver: FakeMutationObserver, setTimeout, clearTimeout },
+    heartbeatTtlMs: 0
+  });
+
+  const mkProj = (wsKey, status, extra = {}) => ({
+    workspaceKey: wsKey,
+    workspacePath: wsKey,
+    displayName: wsKey,
+    ignored: false,
+    headlineStatus: status,
+    totalVisibleTasks: 1,
+    completedTaskCount: status === 'completed' ? 1 : 0,
+    remainingTaskCount: status === 'completed' ? 0 : 1,
+    unknownTaskCount: 0,
+    compactProgress: { visible: true, tone: status === 'completed' ? 'success' : 'primary', text: status === 'completed' ? '✓' : '0/1', dotTone: status === 'completed' ? 'success' : 'primary' },
+    compactGit: { visible: false, tone: 'muted', iconKind: 'muted', text: '' },
+    ...extra
+  });
+
+  const baseHeaders = () => ({
+    'h-done': mkProj('d:/p/done', 'completed'),
+    'h-ov-done': mkProj('d:/p/ov-done', 'completed', { hasManualOverride: true }),
+    'h-wip': mkProj('d:/p/wip', 'in_progress'),
+    'h-active-arch': mkProj('d:/p/active-arch', 'completed'),
+    'h-stuck': mkProj('d:/p/stuck', 'completed')
+  });
+
+  const waitTick = () => new Promise((r) => setTimeout(r, 20));
+
+  // 1. Auto-collapse disabled -> nothing collapses
+  renderer.applySnapshot({
+    mappingRevision: 1,
+    settings: { autoCollapseCompletedProjects: false },
+    headersByHid: baseHeaders(),
+    tasksByConversationId: {},
+    conversationWorkspaceById: { 'conv-arch-viewed': 'd:/p/active-arch' }
+  });
+  await waitTick();
+  assert.equal(hDone.header.getAttribute('aria-expanded'), 'true');
+  assert.equal(hOverrideDone.header.getAttribute('aria-expanded'), 'true');
+
+  // 2. Auto-collapse enabled -> completed & override-completed collapse; in_progress and active-archived stay open!
+  renderer.applySnapshot({
+    mappingRevision: 2,
+    settings: { autoCollapseCompletedProjects: true },
+    headersByHid: baseHeaders(),
+    tasksByConversationId: {},
+    conversationWorkspaceById: { 'conv-arch-viewed': 'd:/p/active-arch' }
+  });
+  await waitTick();
+  assert.equal(hDone.header.getAttribute('aria-expanded'), 'false');
+  assert.equal(hOverrideDone.header.getAttribute('aria-expanded'), 'false');
+  assert.equal(hWip.header.getAttribute('aria-expanded'), 'true');
+  assert.equal(hActiveArch.header.getAttribute('aria-expanded'), 'true', 'Active plugin-archived chat MUST protect folder from auto-collapse');
+  assert.equal(hStuck.getClicks(), 1);
+
+  // 3. Manual user click expands hDone -> deferred settlement commits userExpandedCompleted so snapshots do NOT snap it shut
+  hDone.header.click({ isTrusted: true });
+  assert.equal(hDone.header.getAttribute('aria-expanded'), 'true');
+  await waitTick();
+  renderer.applySnapshot({
+    mappingRevision: 3,
+    settings: { autoCollapseCompletedProjects: true },
+    headersByHid: baseHeaders(),
+    tasksByConversationId: {},
+    conversationWorkspaceById: { 'conv-arch-viewed': 'd:/p/active-arch' }
+  });
+  await waitTick();
+  assert.equal(hDone.header.getAttribute('aria-expanded'), 'true', 'Manual expansion must be respected');
+
+  // 4. Clicking nested menu button inside hDone MUST NOT record a toggle gesture or disturb exemption
+  hDone.menuBtn.click({ isTrusted: true });
+  await waitTick();
+  renderer.applySnapshot({
+    mappingRevision: 4,
+    settings: { autoCollapseCompletedProjects: true },
+    headersByHid: baseHeaders(),
+    tasksByConversationId: {},
+    conversationWorkspaceById: { 'conv-arch-viewed': 'd:/p/active-arch' }
+  });
+  await waitTick();
+  assert.equal(hDone.header.getAttribute('aria-expanded'), 'true', 'Nested button click must not clear manual expansion');
+
+  // 5. Keyboard Enter + browser-generated click within 150ms treated as ONE gesture clearing manual expansion
+  doc._dispatchCapture('keydown', { type: 'keydown', key: 'Enter', target: hDone.header, isTrusted: true });
+  hDone.header.click({ isTrusted: true });
+  assert.equal(hDone.header.getAttribute('aria-expanded'), 'false');
+  await waitTick();
+  // If host later re-expands hDone without user gesture, exemption was cleared so it auto-collapses again
+  hDone.header.setAttribute('aria-expanded', 'true');
+  await waitTick();
+  assert.equal(hDone.header.getAttribute('aria-expanded'), 'false');
+
+  // 6. Status leaves completed -> clears exemption so returning to completed auto-collapses again
+  hDone.header.click({ isTrusted: true }); // user re-expands while completed
+  await waitTick();
+  assert.equal(hDone.header.getAttribute('aria-expanded'), 'true');
+  const hMapRunning = { ...baseHeaders(), 'h-done': mkProj('d:/p/done', 'running') };
+  renderer.applySnapshot({ mappingRevision: 5, settings: { autoCollapseCompletedProjects: true }, headersByHid: hMapRunning, tasksByConversationId: {}, conversationWorkspaceById: { 'conv-arch-viewed': 'd:/p/active-arch' } });
+  await waitTick();
+  renderer.applySnapshot({ mappingRevision: 6, settings: { autoCollapseCompletedProjects: true }, headersByHid: baseHeaders(), tasksByConversationId: {}, conversationWorkspaceById: { 'conv-arch-viewed': 'd:/p/active-arch' } });
+  await waitTick();
+  assert.equal(hDone.header.getAttribute('aria-expanded'), 'false', 'Returning to completed must clear stale manual exemption');
+
+  // 7. Overlay guard: open [role="menu"] pauses auto-collapse until closed
+  const menuOverlay = doc.createElement('div');
+  menuOverlay.setAttribute('role', 'menu');
+  doc.body.appendChild(menuOverlay);
+  const hOverlayTest = addHeader('h-overlay', true);
+  renderer.applySnapshot({
+    mappingRevision: 7,
+    settings: { autoCollapseCompletedProjects: true },
+    headersByHid: { ...baseHeaders(), 'h-overlay': mkProj('d:/p/overlay', 'completed') },
+    tasksByConversationId: {},
+    conversationWorkspaceById: { 'conv-arch-viewed': 'd:/p/active-arch' }
+  });
+  await waitTick();
+  assert.equal(hOverlayTest.header.getAttribute('aria-expanded'), 'true', 'Open menu overlay must pause auto-collapse');
+  menuOverlay.remove();
+  renderer.applySnapshot({
+    mappingRevision: 8,
+    settings: { autoCollapseCompletedProjects: true },
+    headersByHid: { ...baseHeaders(), 'h-overlay': mkProj('d:/p/overlay', 'completed') },
+    tasksByConversationId: {},
+    conversationWorkspaceById: { 'conv-arch-viewed': 'd:/p/active-arch' }
+  });
+  await waitTick();
+  assert.equal(hOverlayTest.header.getAttribute('aria-expanded'), 'false');
+
+  // 8. F-005 same-node virtualizer recycling race: pending gesture on A where aria-expanded changes BEFORE data-ptmod-sp-hid refreshes to B
+  const hRecycle = addHeader('h-A', false);
+  const headersAB = {
+    ...baseHeaders(),
+    'h-A': mkProj('d:/p/proj-A', 'completed'),
+    'h-B': mkProj('d:/p/proj-B', 'completed')
+  };
+  renderer.applySnapshot({
+    mappingRevision: 9,
+    settings: { autoCollapseCompletedProjects: true },
+    headersByHid: headersAB,
+    tasksByConversationId: {},
+    conversationWorkspaceById: { 'conv-arch-viewed': 'd:/p/active-arch' }
+  });
+  await waitTick();
+  // Record pending manual gesture on A (capture click on h-A while collapsed, without toggling A yet)
+  doc._dispatchCapture('click', { type: 'click', target: hRecycle.header, isTrusted: true });
+  // Virtualizer recycles same DOM node to B: aria-expanded flips to 'true' FIRST (firing Isolated-World MutationObserver while hid is STILL 'h-A'!)
+  hRecycle.header.setAttribute('aria-expanded', 'true');
+  // Page World then updates data-ptmod-sp-hid to 'h-B' BEFORE deferred settlement runs
+  hRecycle.header.setAttribute('data-ptmod-sp-hid', 'h-B');
+  await waitTick();
+  // B on recycled node MUST NOT inherit A's gesture as manual expand -> B auto-collapses!
+  assert.equal(hRecycle.header.getAttribute('aria-expanded'), 'false', 'Recycled node now showing B must auto-collapse cleanly');
+  // And A MUST NOT have been wrongly added to userExpandedCompleted! Mount A expanded on a fresh node -> A auto-collapses!
+  const hAFresh = addHeader('h-A', true);
+  renderer.applySnapshot({
+    mappingRevision: 10,
+    settings: { autoCollapseCompletedProjects: true },
+    headersByHid: headersAB,
+    tasksByConversationId: {},
+    conversationWorkspaceById: { 'conv-arch-viewed': 'd:/p/active-arch' }
+  });
+  await waitTick();
+  assert.equal(hAFresh.header.getAttribute('aria-expanded'), 'false', 'F-005: A exemption must remain unchanged when state flipped before HID refresh');
+
+  // 9. Retry cap: hStuck refuses to toggle and MUST stop being clicked (<= 2 total attempts even across repeated snapshots)
+  assert.ok(hStuck.getClicks() <= 2, `Retry cap must hold, got ${hStuck.getClicks()}`);
+
+  renderer.dispose();
+  assert.equal((doc.captureListeners.get('click') || []).length, 0);
+  assert.equal((doc.captureListeners.get('keydown') || []).length, 0);
 });
