@@ -42,6 +42,7 @@ function renderAuxClientScript() {
   const params = new URLSearchParams(location.search);
   const token = params.get('token') || '';
   const root = document.getElementById('app');
+  const openArchivedKeys = new Set();
 
   function el(tag, attrs, ...children) {
     const node = document.createElement(tag);
@@ -154,6 +155,29 @@ function renderAuxClientScript() {
     );
   }
 
+  function renderArchivedSection(proj, archivedTasks) {
+    const key = String(proj.workspaceKey || proj.workspacePath || 'unbound');
+    if (archivedTasks.length === 0) {
+      openArchivedKeys.delete(key);
+      return null;
+    }
+    const details = el('details', {
+      className: 'archived-box',
+      open: openArchivedKeys.has(key) ? 'open' : null,
+      onToggle: (e) => {
+        const target = e?.currentTarget || e?.target;
+        if (target && (target.open || target.hasAttribute?.('open'))) {
+          openArchivedKeys.add(key);
+        } else {
+          openArchivedKeys.delete(key);
+        }
+      }
+    },
+    el('summary', null, '已归档任务 (' + archivedTasks.length + ')'),
+    el('div', { className: 'task-list' }, archivedTasks.map((t) => renderTaskRow(proj, t, true))));
+    return details;
+  }
+
   function renderUnboundCard(unbound) {
     const header = el('div', { className: 'card-head' },
       el('div', { className: 'card-title-wrap' },
@@ -184,12 +208,7 @@ function renderAuxClientScript() {
       ? el('div', { className: 'task-list' }, visibleTasks.map((t) => renderTaskRow(unbound, t, false)))
       : null;
 
-    const archivedSection = archivedTasks.length > 0
-      ? el('details', { className: 'archived-box' },
-          el('summary', null, '已归档任务 (' + archivedTasks.length + ')'),
-          el('div', { className: 'task-list' }, archivedTasks.map((t) => renderTaskRow(unbound, t, true)))
-        )
-      : null;
+    const archivedSection = renderArchivedSection(unbound, archivedTasks);
 
     return el('section', { className: 'card card-unbound' }, header, summaryLine, taskList, archivedSection);
   }
@@ -247,12 +266,7 @@ function renderAuxClientScript() {
       ? el('div', { className: 'task-list' }, visibleTasks.map((t) => renderTaskRow(proj, t, false)))
       : null;
 
-    const archivedSection = archivedTasks.length > 0
-      ? el('details', { className: 'archived-box' },
-          el('summary', null, '已归档任务 (' + archivedTasks.length + ')'),
-          el('div', { className: 'task-list' }, archivedTasks.map((t) => renderTaskRow(proj, t, true)))
-        )
-      : null;
+    const archivedSection = renderArchivedSection(proj, archivedTasks);
 
     return el('section', { className: 'card' + (proj.ignored ? ' is-ignored' : '') }, header, summaryLine, gitLine, actions, taskList, archivedSection);
   }

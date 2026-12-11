@@ -129,7 +129,7 @@ The user wants:
     - Each row has `data-ptmod-sp-unbound-row="true"`, `data-ptmod-sp-conv-id="<cid>"`, and `data-ptmod-sp-task-status="<effectiveStatus>"` mirroring `.agy-sidebar-row` color-layered styling (`--ptmod-sp-row-bg` + `2.5px` left accent bar + leading 14x14 Lucide status SVG + truncated title + trailing tabular step count `3/7` or hover `⋯`).
     - Active route highlight (`data-ptmod-sp-active="true"`, `aria-current="page"`) when `doc.location?.pathname` matches `/c/<cid>`.
     - Trusted click on row body dispatches `{ type: 'navigate_conversation', conversationId: cid, expectedWorkspaceKey: UNBOUND_WORKSPACE_KEY }`.
-    - Hovering/clicking the trailing step/action trigger opens `buildTaskFloatContent(task, true)` with `anchorEl: unboundRowEl`.
+    - Hovering the trailing step/action trigger shows the read-only task tooltip (`buildTaskFloatContent(task, false)`) and clicking opens the interactive action popover (`buildTaskFloatContent(task, true)`) with `anchorEl: unboundRowEl` (matching native conversation rows so casual hover never leaves sticky popovers open).
   - **Compatible Popover Anchor Validation**:
     - Update `extractConvIdFromRow(rowEl)` to check `rowEl.getAttribute?.('data-ptmod-sp-conv-id')` first (for plugin-owned unbound rows) before falling back to `a[href^="/c/"]` (for native rows).
     - Reconcile unbound rows in place keyed by `conversationId` (updating status/icon/step/active state without needlessly destroying unchanged row nodes, so an open popover stays mounted across unrelated snapshots and closes immediately via `validateActiveFloat()` when its row detaches, is archived/disappears from `tasksByConversationId`, or changes `workspaceKey`).

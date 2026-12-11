@@ -4,6 +4,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
 import {
@@ -3144,7 +3145,7 @@ test('unbound conversations aggregate across disk fallback, multi-Hub upgrade, a
     // Add an annotation binding conv-disk-ann-bound to realDir (even with NO brain/ transcript file!)
     const annDir = path.join(appDataDir, 'annotations');
     fs.mkdirSync(annDir, { recursive: true });
-    const fileUri = `file:///${realDir.replace(/\\/g, '/')}`;
+    const fileUri = pathToFileURL(realDir).href;
     fs.writeFileSync(path.join(annDir, 'conv-disk-ann-bound.json'), JSON.stringify({ uri: fileUri }));
 
     const missingDir = path.join(realDir, 'deleted-subdir-does-not-exist');
@@ -3663,9 +3664,14 @@ test('sidebar renderer mounts collapsible scrollable unbound top box above folde
   headBtn.dispatch('click', { isTrusted: true });
   assert.equal(headBtn.getAttribute('aria-expanded'), 'true');
 
-  // Turning showUnboundBox off or emptying tasks removes the box cleanly
+  // Turning showUnboundBox off while an unbound task popover is open MUST close the popover (F-001)
+  const oldRowDot = box.querySelectorAll('[data-ptmod-sp-unbound-row="true"]')[0].querySelector('.ptmod-sp-row-action-dot');
+  assert.ok(oldRowDot);
+  oldRowDot.dispatch('click', { isTrusted: true });
+  assert.ok(doc.body.querySelector('.ptmod-sp-float[data-ptmod-sp-popover="true"]'), 'Popover must be open before toggling showUnboundBox off');
   renderer.applySnapshot(makeSnap([tOld], { showUnboundBox: false }));
   assert.equal(nav.querySelector('[data-ptmod-sp-role="unbound-box"]'), null);
+  assert.equal(doc.body.querySelector('.ptmod-sp-float[data-ptmod-sp-popover="true"]'), null, 'Disabling unbound box must close popover anchored inside it');
   renderer.applySnapshot(makeSnap([tOld], { showUnboundBox: true }));
   assert.ok(nav.querySelector('[data-ptmod-sp-role="unbound-box"]'));
   renderer.applySnapshot(makeSnap([]));
@@ -3735,9 +3741,11 @@ test('guarded auto-collapse collapses completed projects, honors confirmed manua
   // Active route is a PLUGIN-ARCHIVED conversation inside d:/p/active-arch (absent from tasksByConversationId!)
   doc.location.pathname = '/c/conv-arch-viewed';
 
+  let mockNowMs = 10_000;
   const renderer = createSidebarRenderer(doc, {
     sendAction: () => {},
     globalObj: { MutationObserver: FakeMutationObserver, setTimeout, clearTimeout },
+    now: () => mockNowMs,
     heartbeatTtlMs: 0
   });
 
@@ -3841,7 +3849,25 @@ test('guarded auto-collapse collapses completed projects, honors confirmed manua
   await waitTick();
   assert.equal(hDone.header.getAttribute('aria-expanded'), 'false', 'Returning to completed must clear stale manual exemption');
 
-  // 7. Overlay guard: open [role="menu"] pauses auto-collapse until closed
+  // 7. Overlay guard: visible [role="menu"] pauses auto-collapse, while a [role="menu"] beneath a hidden ancestor does NOT block (F-003)
+  const hiddenAncestor = doc.createElement('div');
+  hiddenAncestor.style.display = 'none';
+  const hiddenMenu = doc.createElement('div');
+  hiddenMenu.setAttribute('role', 'menu');
+  hiddenAncestor.appendChild(hiddenMenu);
+  doc.body.appendChild(hiddenAncestor);
+  const hHiddenMenuTest = addHeader('h-hidden-menu', true);
+  renderer.applySnapshot({
+    mappingRevision: 6,
+    settings: { autoCollapseCompletedProjects: true },
+    headersByHid: { ...baseHeaders(), 'h-hidden-menu': mkProj('d:/p/hidden-menu', 'completed') },
+    tasksByConversationId: {},
+    conversationWorkspaceById: { 'conv-arch-viewed': 'd:/p/active-arch' }
+  });
+  await waitTick();
+  assert.equal(hHiddenMenuTest.header.getAttribute('aria-expanded'), 'false', 'Menu beneath hidden ancestor must not suppress auto-collapse');
+  hiddenAncestor.remove();
+
   const menuOverlay = doc.createElement('div');
   menuOverlay.setAttribute('role', 'menu');
   doc.body.appendChild(menuOverlay);
@@ -3902,8 +3928,28 @@ test('guarded auto-collapse collapses completed projects, honors confirmed manua
   await waitTick();
   assert.equal(hAFresh.header.getAttribute('aria-expanded'), 'false', 'F-005: A exemption must remain unchanged when state flipped before HID refresh');
 
-  // 9. Retry cap: hStuck refuses to toggle and MUST stop being clicked (<= 2 total attempts even across repeated snapshots)
-  assert.ok(hStuck.getClicks() <= 2, `Retry cap must hold, got ${hStuck.getClicks()}`);
+  // 9. Retry cap (F-004): advance controlled clock past two 2000ms cooldown windows and prove Attempt 2 runs while Attempt 3 is blocked by the 2-attempt ceiling
+  assert.equal(hStuck.getClicks(), 1, 'First stuck attempt must have fired');
+  mockNowMs += 2500;
+  renderer.applySnapshot({
+    mappingRevision: 11,
+    settings: { autoCollapseCompletedProjects: true },
+    headersByHid: headersAB,
+    tasksByConversationId: {},
+    conversationWorkspaceById: { 'conv-arch-viewed': 'd:/p/active-arch' }
+  });
+  await waitTick();
+  assert.equal(hStuck.getClicks(), 2, 'Second stuck attempt must fire after cooldown expires');
+  mockNowMs += 5000;
+  renderer.applySnapshot({
+    mappingRevision: 12,
+    settings: { autoCollapseCompletedProjects: true },
+    headersByHid: headersAB,
+    tasksByConversationId: {},
+    conversationWorkspaceById: { 'conv-arch-viewed': 'd:/p/active-arch' }
+  });
+  await waitTick();
+  assert.equal(hStuck.getClicks(), 2, 'Retry ceiling must stop a third click even after cooldown expires');
 
   renderer.dispose();
   assert.equal((doc.captureListeners.get('click') || []).length, 0);
@@ -4005,11 +4051,12 @@ test('Aux Pane rejects UNBOUND_WORKSPACE_KEY on refresh-git and keeps unbound ca
       };
     };
 
+    let pollCallback = null;
     const auxSandbox = {
       document: auxDoc,
       location: { search: `?token=${token}` },
       URLSearchParams,
-      setInterval: () => 0,
+      setInterval: (fn) => { pollCallback = fn; return 1; },
       prompt: () => '',
       fetch: async (urlPath, init = {}) => {
         if (urlPath === '/api/action') {
@@ -4049,8 +4096,20 @@ test('Aux Pane rejects UNBOUND_WORKSPACE_KEY on refresh-git and keeps unbound ca
     assert.ok(cardsAfterArch[0].textContent.includes('无目录会话'));
     assert.ok(cardsAfterArch[0].textContent.includes('已归档任务 (1)'));
 
+    // Open the archived disclosure and verify a 5s polling refresh preserves its open state (F-002)
+    const archDetails = cardsAfterArch[0].querySelector('details');
+    assert.ok(archDetails);
+    archDetails.open = true;
+    archDetails.dispatch('toggle', {});
+    assert.equal(typeof pollCallback, 'function');
+    await pollCallback();
+    await new Promise((r) => setTimeout(r, 20));
+    const archDetailsAfterPoll = appDiv.querySelectorAll('section')[0].querySelector('details');
+    assert.ok(archDetailsAfterPoll);
+    assert.equal(archDetailsAfterPoll.getAttribute('open'), 'open', 'Polling refresh must preserve open archived disclosure');
+
     // Click 恢复显示 -> restores task back to visible unbound list
-    const restoreBtn = cardsAfterArch[0].querySelectorAll('button').find((b) => b.textContent === '恢复显示');
+    const restoreBtn = appDiv.querySelectorAll('section')[0].querySelectorAll('button').find((b) => b.textContent === '恢复显示');
     assert.ok(restoreBtn, 'Archived unbound task must expose 恢复显示 button');
     restoreBtn.dispatch('click', { isTrusted: true });
     await new Promise((r) => setTimeout(r, 25));

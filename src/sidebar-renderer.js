@@ -541,7 +541,8 @@ function deriveFallbackCompactStep(task) {
 export function createSidebarRenderer(doc, {
   sendAction = () => {},
   globalObj = globalThis,
-  heartbeatTtlMs = 35_000
+  heartbeatTtlMs = 35_000,
+  now = () => Date.now()
 } = {}) {
   if (typeof globalObj.__ptmodSidebarProgressDispose === 'function') {
     try { globalObj.__ptmodSidebarProgressDispose(); } catch {}
@@ -554,7 +555,7 @@ export function createSidebarRenderer(doc, {
   let hoverTimer = null;
   let observer = null;
   let isRendering = false;
-  let lastHeartbeatMs = Date.now();
+  let lastHeartbeatMs = now();
   let watchdogTimer = null;
   let unboundCollapsed = false;
   let unboundBoxEl = null;
@@ -575,14 +576,14 @@ export function createSidebarRenderer(doc, {
   const cancelTimeout = typeof globalObj?.clearTimeout === 'function' ? globalObj.clearTimeout.bind(globalObj) : clearTimeout;
 
   function heartbeat() {
-    if (!disposed) lastHeartbeatMs = Date.now();
+    if (!disposed) lastHeartbeatMs = now();
   }
 
   if (Number.isFinite(heartbeatTtlMs) && heartbeatTtlMs > 0) {
     const checkMs = Math.max(20, Math.min(5000, Math.floor(heartbeatTtlMs / 3)));
     watchdogTimer = setInterval(() => {
       if (disposed) return;
-      if (Date.now() - lastHeartbeatMs >= heartbeatTtlMs) {
+      if (now() - lastHeartbeatMs >= heartbeatTtlMs) {
         dispose();
       }
     }, checkMs);
@@ -1126,19 +1127,56 @@ export function createSidebarRenderer(doc, {
     return Boolean(nearest && nearest !== headerEl && headerEl.contains?.(nearest));
   }
 
+  function isNodeEffectivelyVisible(node) {
+    if (!node) return false;
+    let cur = node;
+    while (cur && cur !== doc) {
+      if (hasAttr(cur, 'hidden') || hasAttr(cur, 'inert') || cur.getAttribute?.('aria-hidden') === 'true') {
+        return false;
+      }
+      if (cur.style?.display === 'none' || cur.style?.visibility === 'hidden' || cur.style?.opacity === '0') {
+        return false;
+      }
+      if (typeof globalObj?.getComputedStyle === 'function') {
+        try {
+          const cs = globalObj.getComputedStyle(cur);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) {
+            return false;
+          }
+        } catch {}
+      }
+      cur = cur.parentNode;
+    }
+    if (typeof node.getBoundingClientRect === 'function') {
+      const rect = node.getBoundingClientRect();
+      if (rect && Number.isFinite(rect.width) && Number.isFinite(rect.height) && rect.width === 0 && rect.height === 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function hasBlockingOverlay() {
     if (activeFloat) return true;
     const overlays = doc.querySelectorAll?.('[role="menu"],[role="dialog"]') || [];
     for (const node of overlays) {
       if (!node || isOwnedNode(node)) continue;
-      if (hasAttr(node, 'hidden') || node.getAttribute?.('aria-hidden') === 'true') continue;
-      if (node.style?.display === 'none' || node.style?.visibility === 'hidden') continue;
-      return true;
+      if (isNodeEffectivelyVisible(node)) return true;
     }
     return false;
   }
 
   function removeUnboundBox() {
+    if (
+      activeFloat
+      && activeFloatTarget
+      && (
+        (activeFloatTarget.anchorEl && unboundBoxEl?.contains?.(activeFloatTarget.anchorEl))
+        || (activeFloatTarget.kind === 'task' && activeFloatTarget.workspaceKey === UNBOUND_WORKSPACE_KEY)
+      )
+    ) {
+      closeFloat();
+    }
     if (unboundBoxEl) {
       unboundBoxEl.remove();
       unboundBoxEl = null;
@@ -1750,7 +1788,7 @@ export function createSidebarRenderer(doc, {
     if (disposed || isRendering || !lastSnapshot) return;
     const snapshot = lastSnapshot;
     const headersByHid = snapshot.headersByHid || {};
-    const nowMs = Date.now();
+    const nowMs = now();
 
     // 1. Confirm pending manual toggle gestures AFTER mutation delivery (guards against same-node recycling before HID refresh)
     for (const [headerEl, gesture] of [...pendingManualGesture.entries()]) {
@@ -2004,7 +2042,7 @@ export function createSidebarRenderer(doc, {
     const liveHid = headerEl.getAttribute?.('data-ptmod-sp-hid') || '';
     if (!ctx || !liveHid || liveHid !== ctx.hid || ctx.proj?.headlineStatus !== 'completed' || ctx.proj?.ignored) return;
 
-    const nowMs = Date.now();
+    const nowMs = now();
     const existing = pendingManualGesture.get(headerEl);
     if (
       ev.type === 'click'
