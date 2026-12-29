@@ -205,6 +205,10 @@ export function buildPageWorldObserverExpression(platform = process.platform) {
   const TTL_MS = ${HEARTBEAT_TTL_MS};
   const PLATFORM = ${JSON.stringify(platform)};
   const SIDEBAR_SEL = '[role="navigation"][aria-label="Sidebar"], [role="navigation"][data-agy-original-aria-label="Sidebar"]';
+  const SIDEBAR_ANCHOR_SEL = '[data-testid="conversation-list-sidebar"], [data-testid="sidebar-navigation-items"]';
+  const EXPLICIT_INPUT_SEL = '[aria-label="Message input"], [data-agy-original-aria-label="Message input"]';
+  const COMBOBOX_INPUT_SEL = '[contenteditable="true"][role="combobox"]';
+  const GENERIC_EDITABLE_SEL = '[contenteditable="true"]';
   let disposed = false;
   let lastBeat = Date.now();
   let lastEmitSig = '';
@@ -321,12 +325,16 @@ export function buildPageWorldObserverExpression(platform = process.platform) {
   }
 
   function findSidebarNav() {
-    return document.querySelector(SIDEBAR_SEL);
+    const explicit = document.querySelector(SIDEBAR_SEL);
+    if (explicit) return explicit;
+    const anchor = document.querySelector(SIDEBAR_ANCHOR_SEL);
+    return anchor?.closest?.('[role="navigation"], nav, aside') || anchor?.parentElement || null;
   }
 
   function nodeTouchesSidebarOrHeader(n) {
     if (!n || typeof n !== 'object') return false;
     if (n.matches?.(SIDEBAR_SEL) || n.querySelector?.(SIDEBAR_SEL)) return true;
+    if (n.matches?.(SIDEBAR_ANCHOR_SEL) || n.querySelector?.(SIDEBAR_ANCHOR_SEL)) return true;
     if (n.matches?.('[data-testid="project-header"], [data-ptmod-sp-hid]') || n.querySelector?.('[data-testid="project-header"], [data-ptmod-sp-hid]')) return true;
     return false;
   }
@@ -407,42 +415,93 @@ export function buildPageWorldObserverExpression(platform = process.platform) {
     return out;
   }
 
-  function pageSource() {
-    return document.querySelector('[aria-label="Message input"],[data-agy-original-aria-label="Message input"]')
-      || document.querySelector('a[href="/customizations"]')
-      || document.querySelector('#root')?.firstElementChild
-      || document.body?.firstElementChild;
+  function pageSources() {
+    const out = [];
+    const seen = new Set();
+    const add = (el) => {
+      if (el && !seen.has(el)) {
+        seen.add(el);
+        out.push(el);
+      }
+    };
+    add(document.querySelector('[aria-label="Message input"],[data-agy-original-aria-label="Message input"]'));
+    add(document.querySelector('[contenteditable="true"][role="combobox"]'));
+    add(document.querySelector('[contenteditable="true"]'));
+    add(document.querySelector('a[href="/customizations"]'));
+    add(document.querySelector('#root')?.firstElementChild);
+    add(document.body?.firstElementChild);
+    return out;
   }
 
   function findStore() {
-    const vals = providersOf(pageSource());
-    for (const v of vals) {
-      if (v && v.store && typeof v.store.getState === 'function') return v.store;
+    for (const seed of pageSources()) {
+      for (const v of providersOf(seed)) {
+        if (v && v.store && typeof v.store.getState === 'function') return v.store;
+      }
     }
     return null;
   }
 
   function findProjectService() {
-    const vals = providersOf(pageSource());
-    for (const v of vals) {
-      if (v && v.core && v.core.projectManagementService) return v.core.projectManagementService;
+    for (const seed of pageSources()) {
+      for (const v of providersOf(seed)) {
+        if (v && v.core && v.core.projectManagementService) return v.core.projectManagementService;
+      }
     }
     return null;
   }
 
+  function isCandidateVisible(el) {
+    if (!el || typeof el !== 'object') return false;
+    let cur = el;
+    while (cur && cur !== document) {
+      if (cur.hasAttribute?.('hidden') || cur.getAttribute?.('aria-hidden') === 'true') return false;
+      if (cur.style?.display === 'none' || cur.style?.visibility === 'hidden') return false;
+      cur = cur.parentNode;
+    }
+    return true;
+  }
+
+  function hasUsableAgentState(prov) {
+    if (!prov || typeof prov.getState !== 'function') return false;
+    try {
+      const st = prov.getState();
+      return Boolean(st && typeof st.conversationId === 'string' && st.conversationId.trim());
+    } catch {
+      return false;
+    }
+  }
+
   function findActiveAgentProvider() {
-    const inputs = [...document.querySelectorAll('[aria-label="Message input"],[data-agy-original-aria-label="Message input"]')];
-    for (const el of inputs) {
-      for (const v of providersOf(el)) {
-        const prov = v && v.cascadeContext && v.cascadeContext.state && v.cascadeContext.state.agentStateProvider;
-        if (prov && typeof prov.getState === 'function') return prov;
+    const tiers = [
+      [...document.querySelectorAll(EXPLICIT_INPUT_SEL)],
+      [...document.querySelectorAll(COMBOBOX_INPUT_SEL)],
+      [...document.querySelectorAll(GENERIC_EDITABLE_SEL)],
+      pageSources()
+    ];
+    let fallbackProv = null;
+    const seenEls = new Set();
+    for (const rawList of tiers) {
+      const visible = [];
+      const hidden = [];
+      for (const el of rawList) {
+        if (!el || seenEls.has(el)) continue;
+        seenEls.add(el);
+        if (isCandidateVisible(el)) visible.push(el);
+        else hidden.push(el);
+      }
+      for (const el of [...visible, ...hidden]) {
+        for (const v of providersOf(el)) {
+          const prov = (v && v.cascadeContext && v.cascadeContext.state && v.cascadeContext.state.agentStateProvider)
+            || (v && v.agentStateProvider);
+          if (prov && typeof prov.getState === 'function') {
+            if (hasUsableAgentState(prov)) return prov;
+            if (!fallbackProv) fallbackProv = prov;
+          }
+        }
       }
     }
-    for (const v of providersOf(pageSource())) {
-      const prov = v && v.cascadeContext && v.cascadeContext.state && v.cascadeContext.state.agentStateProvider;
-      if (prov && typeof prov.getState === 'function') return prov;
-    }
-    return null;
+    return fallbackProv;
   }
 
   function extractUriFromProject(proj) {
@@ -924,6 +983,8 @@ export function buildNavigateConversationExpression(conversationId, projectId = 
   function findTanStackRouter() {
     const seeds = [
       document.querySelector('[aria-label="Message input"],[data-agy-original-aria-label="Message input"]'),
+      document.querySelector('[contenteditable="true"][role="combobox"]'),
+      document.querySelector('[contenteditable="true"]'),
       document.querySelector('a[href="/customizations"]'),
       document.querySelector('#root')?.firstElementChild,
       document.body?.firstElementChild
@@ -1302,6 +1363,33 @@ export function isValidLoopbackDebuggerUrl(wsUrl, expectedPort, expectedHost = '
   }
 }
 
+const HUB_TITLE_RE = /(?:(?:^| - |\(\d+\) )Antigravity(?:\s*(?:\([^)]+\)|\[[^\]]+\]))?|(?:\s|^)(?:\((?:SSH|WSL):\s*[^)]+\)|\[(?:SSH|WSL):\s*[^\]]+\]))$/;
+const HUB_PATH_RE = /^\/(?:c\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}|powertools|customizations|automations)(?:\/|$)/;
+const AUTH_SCREEN_PATH_RE = /^\/(?:onboarding|login|signin|welcome)(?:\/|$)/;
+
+function matchesHubTargetMetadata(target, url) {
+  return HUB_TITLE_RE.test(String(target?.title || ''))
+    || HUB_PATH_RE.test(url.pathname)
+    || AUTH_SCREEN_PATH_RE.test(url.pathname);
+}
+
+export function buildHubVerificationExpression(expectedOrigin) {
+  const originJson = JSON.stringify(String(expectedOrigin || ''));
+  return `(() => {
+  try {
+    if (typeof location === 'undefined' || location.origin !== ${originJson}) return false;
+    return Boolean(
+      globalThis.electronNative
+      || globalThis.sshRemote
+      || globalThis.createFileRoute
+      || (typeof document !== 'undefined' && document.querySelector?.('[data-testid="conversation-list-sidebar"],[data-testid="sidebar-navigation-items"]'))
+    );
+  } catch {
+    return false;
+  }
+})()`;
+}
+
 export function isHubPageTarget(target, expectedPort = null, expectedHost = '127.0.0.1') {
   if (!target || target.type !== 'page' || typeof target.webSocketDebuggerUrl !== 'string') return false;
   if (expectedPort !== null && !isValidLoopbackDebuggerUrl(target.webSocketDebuggerUrl, expectedPort, expectedHost)) {
@@ -1309,7 +1397,16 @@ export function isHubPageTarget(target, expectedPort = null, expectedHost = '127
   }
   try {
     const u = new URL(target.url || '');
-    return u.protocol === 'https:' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname);
+    if (u.username || u.password) return false;
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)) return false;
+    // Pre-2.40 Antigravity Hub used https:// loopback; 2.40+ uses http:// on a dynamic port
+    if (u.protocol === 'https:') return true;
+    if (u.protocol === 'http:') {
+      const p = Number(u.port);
+      if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
+      return matchesHubTargetMetadata(target, u);
+    }
+    return false;
   } catch {
     return false;
   }
@@ -1432,7 +1529,11 @@ export function createCdpController({
   onStatusChange,
   onDiagnostic = null,
   pollIntervalMs = 5000,
-  heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS
+  heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
+  findPortFile = findDevToolsActivePortFile,
+  readPort = (portFile) => Number(fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0]),
+  discoverTargets = discoverHubTargets,
+  connectSocket = connectCdpSocket
 } = {}) {
   const attached = new Map();
   let pollTimer = null;
@@ -1487,160 +1588,196 @@ export function createCdpController({
     if (!isValidLoopbackDebuggerUrl(target.webSocketDebuggerUrl, expectedPort, expectedHost)) {
       throw new Error('Rejected non-loopback or unexpected CDP debugger WebSocket URL');
     }
-    const client = await connectCdpSocket(target.webSocketDebuggerUrl);
-    await client.send('Page.enable');
-    await client.send('Runtime.enable');
+    const client = await connectSocket(target.webSocketDebuggerUrl);
+    let unsubEvent = null;
+    let emittedTelemetry = false;
+    let entry = null;
 
-    const tree = await client.send('Page.getFrameTree');
-    const frameId = tree?.frameTree?.frame?.id;
-    if (!frameId) {
-      client.close();
-      throw new Error('No main frameId');
-    }
+    try {
+      await client.send('Page.enable');
+      await client.send('Runtime.enable');
 
-    const isolated = await client.send('Page.createIsolatedWorld', {
-      frameId,
-      worldName: ISOLATED_WORLD_NAME,
-      grantUniveralAccess: false
-    });
-    const isolatedContextId = isolated?.executionContextId;
-    if (!isolatedContextId) {
-      client.close();
-      throw new Error('Failed to create isolated world');
-    }
-
-    const bridgeNonce = crypto.randomBytes(16).toString('hex');
-    await client.send('Runtime.addBinding', { name: TELEMETRY_BINDING_NAME });
-    await client.send('Runtime.addBinding', { name: ACTION_BINDING_NAME, executionContextId: isolatedContextId });
-
-    const entry = {
-      targetId: target.id,
-      wsUrl: target.webSocketDebuggerUrl,
-      client,
-      isolatedContextId,
-      bridgeNonce,
-      headerMap: new Map(),
-      knownHeaderMap: new Map(),
-      knownProjects: [],
-      headerMapSig: '',
-      mappingRevision: 0,
-      capabilities: null
-    };
-
-    const telemetryRouter = createTelemetryRouter({
-      expectedTargetId: target.id,
-      onTelemetry: (snap) => {
-        entry.capabilities = snap.capabilities || null;
-        // Pre-seed deterministic hids for all known projects (including offscreen projects below the fold),
-        // retain the last successful provider project inventory across failed reads, clear provider-derived
-        // aliases and inventory on an authoritative empty project-provider read, and preserve Tier-1
-        // canonical identities over conflicting Tier-2 child-conversation fallbacks.
-        const { knownHeaderMap, knownProjects, combinedMap, resolvedHeaders } = reconcileTelemetryHeaderState(
-          entry.knownHeaderMap,
-          snap,
-          getConversationMap?.() || {},
-          process.platform,
-          entry.knownProjects
-        );
-        entry.knownHeaderMap = knownHeaderMap;
-        entry.knownProjects = knownProjects;
-
-        const nextSig = JSON.stringify([...combinedMap.entries()].map(([h, m]) => [h, m.workspaceKey]).sort());
-        if (nextSig !== entry.headerMapSig) {
-          entry.headerMapSig = nextSig;
-          entry.mappingRevision += 1;
-        }
-        entry.headerMap = combinedMap;
-        onTelemetry?.(target.id, { ...snap, projects: knownProjects, resolvedHeaders });
-        if (typeof snapshotProvider === 'function') {
-          void pushToTarget(entry, snapshotProvider());
-        }
+      // Verify this loopback page is a genuine Antigravity Hub before injecting any world or bindings
+      let expectedOrigin = '';
+      try { expectedOrigin = new URL(target.url || '').origin; } catch {}
+      if (!expectedOrigin) {
+        throw new Error('Invalid target origin');
       }
-    });
+      const verifyRes = await client.send('Runtime.evaluate', {
+        expression: buildHubVerificationExpression(expectedOrigin),
+        returnByValue: true
+      });
+      if (verifyRes?.exceptionDetails || verifyRes?.result?.value !== true) {
+        throw new Error('Rejected non-Hub loopback target');
+      }
 
-    const actionRouter = createBindingActionRouter({
-      expectedTargetId: target.id,
-      expectedContextId: isolatedContextId,
-      expectedNonce: bridgeNonce,
-      getMappingRevision: () => entry.mappingRevision,
-      resolveHid: (hid) => entry.headerMap.get(hid) || null,
-      resolveConversation: (cid) => resolveWorkspaceForConversation?.(cid) || null,
-      onValidAction: (act) => onAction?.(act),
-      onNavigate: (nav) => {
-        void (async () => {
-          if (attached.get(target.id) !== entry) return;
-          try {
-            const evalRes = await entry.client.send('Runtime.evaluate', {
-              expression: buildNavigateConversationExpression(nav.conversationId, nav.projectId),
-              returnByValue: true,
-              awaitPromise: true
-            });
-            const val = evalRes?.result?.value;
-            if (!val?.ok) {
-              onDiagnostic?.({
-                code: 'cdp_navigate_failed',
-                targetId: target.id,
-                conversationId: nav.conversationId,
-                reason: String(val?.reason || evalRes?.exceptionDetails?.text || 'unknown')
+      const tree = await client.send('Page.getFrameTree');
+      const frameId = tree?.frameTree?.frame?.id || '';
+      if (!frameId) {
+        throw new Error('No main frameId');
+      }
+
+      const isolated = await client.send('Page.createIsolatedWorld', {
+        frameId,
+        worldName: ISOLATED_WORLD_NAME,
+        grantUniveralAccess: false
+      });
+      const isolatedContextId = isolated?.executionContextId || 0;
+      if (!isolatedContextId) {
+        throw new Error('Failed to create isolated world');
+      }
+
+      const bridgeNonce = crypto.randomBytes(16).toString('hex');
+      await client.send('Runtime.addBinding', { name: TELEMETRY_BINDING_NAME });
+      await client.send('Runtime.addBinding', { name: ACTION_BINDING_NAME, executionContextId: isolatedContextId });
+
+      entry = {
+        targetId: target.id,
+        wsUrl: target.webSocketDebuggerUrl,
+        client,
+        isolatedContextId,
+        bridgeNonce,
+        headerMap: new Map(),
+        knownHeaderMap: new Map(),
+        knownProjects: [],
+        headerMapSig: '',
+        mappingRevision: 0,
+        capabilities: null
+      };
+
+      const telemetryRouter = createTelemetryRouter({
+        expectedTargetId: target.id,
+        onTelemetry: (snap) => {
+          entry.capabilities = snap.capabilities || null;
+          // Pre-seed deterministic hids for all known projects (including offscreen projects below the fold),
+          // retain the last successful provider project inventory across failed reads, clear provider-derived
+          // aliases and inventory on an authoritative empty project-provider read, and preserve Tier-1
+          // canonical identities over conflicting Tier-2 child-conversation fallbacks.
+          const { knownHeaderMap, knownProjects, combinedMap, resolvedHeaders } = reconcileTelemetryHeaderState(
+            entry.knownHeaderMap,
+            snap,
+            getConversationMap?.() || {},
+            process.platform,
+            entry.knownProjects
+          );
+          entry.knownHeaderMap = knownHeaderMap;
+          entry.knownProjects = knownProjects;
+
+          const nextSig = JSON.stringify([...combinedMap.entries()].map(([h, m]) => [h, m.workspaceKey]).sort());
+          if (nextSig !== entry.headerMapSig) {
+            entry.headerMapSig = nextSig;
+            entry.mappingRevision += 1;
+          }
+          entry.headerMap = combinedMap;
+          emittedTelemetry = true;
+          onTelemetry?.(target.id, { ...snap, projects: knownProjects, resolvedHeaders });
+          if (typeof snapshotProvider === 'function') {
+            void pushToTarget(entry, snapshotProvider());
+          }
+        }
+      });
+
+      const actionRouter = createBindingActionRouter({
+        expectedTargetId: target.id,
+        expectedContextId: isolatedContextId,
+        expectedNonce: bridgeNonce,
+        getMappingRevision: () => entry.mappingRevision,
+        resolveHid: (hid) => entry.headerMap.get(hid) || null,
+        resolveConversation: (cid) => resolveWorkspaceForConversation?.(cid) || null,
+        onValidAction: (act) => onAction?.(act),
+        onNavigate: (nav) => {
+          void (async () => {
+            if (attached.get(target.id) !== entry) return;
+            try {
+              const evalRes = await entry.client.send('Runtime.evaluate', {
+                expression: buildNavigateConversationExpression(nav.conversationId, nav.projectId),
+                returnByValue: true,
+                awaitPromise: true
               });
-            } else if (!val.confirmed) {
+              const val = evalRes?.result?.value;
+              if (!val?.ok) {
+                onDiagnostic?.({
+                  code: 'cdp_navigate_failed',
+                  targetId: target.id,
+                  conversationId: nav.conversationId,
+                  reason: String(val?.reason || evalRes?.exceptionDetails?.text || 'unknown')
+                });
+              } else if (!val.confirmed) {
+                onDiagnostic?.({
+                  code: 'cdp_navigate_unconfirmed',
+                  targetId: target.id,
+                  conversationId: nav.conversationId,
+                  method: String(val.method || '')
+                });
+              }
+            } catch (err) {
               onDiagnostic?.({
-                code: 'cdp_navigate_unconfirmed',
+                code: 'cdp_navigate_error',
                 targetId: target.id,
                 conversationId: nav.conversationId,
-                method: String(val.method || '')
+                detail: err?.message || String(err)
               });
             }
-          } catch (err) {
-            onDiagnostic?.({
-              code: 'cdp_navigate_error',
+          })();
+        }
+      });
+
+      unsubEvent = client.onEvent((msg) => {
+        if (msg.method === 'Runtime.bindingCalled') {
+          if (msg.params?.name === TELEMETRY_BINDING_NAME) {
+            telemetryRouter.handleBindingCall({ targetId: target.id, payload: msg.params.payload });
+          } else if (msg.params?.name === ACTION_BINDING_NAME) {
+            actionRouter.handleBindingCall({
               targetId: target.id,
-              conversationId: nav.conversationId,
-              detail: err?.message || String(err)
+              executionContextId: msg.params.executionContextId,
+              payload: msg.params.payload
             });
           }
-        })();
-      }
-    });
-
-    client.onEvent((msg) => {
-      if (msg.method === 'Runtime.bindingCalled') {
-        if (msg.params?.name === TELEMETRY_BINDING_NAME) {
-          telemetryRouter.handleBindingCall({ targetId: target.id, payload: msg.params.payload });
-        } else if (msg.params?.name === ACTION_BINDING_NAME) {
-          actionRouter.handleBindingCall({
-            targetId: target.id,
-            executionContextId: msg.params.executionContextId,
-            payload: msg.params.payload
-          });
+        } else if (msg.method === 'Page.frameNavigated' && msg.params?.frame?.id === frameId) {
+          void detachTarget(target.id, false, entry);
         }
-      } else if (msg.method === 'Page.frameNavigated' && msg.params?.frame?.id === frameId) {
-        void detachTarget(target.id, false, entry);
-      }
-    });
+      });
 
-    client.ws.addEventListener('close', () => {
-      if (attached.get(target.id) === entry) {
+      // Inject Isolated-World renderer first, then Page-World read-only observer (emits initial snapshot)
+      const initialStamp = readRendererStamp();
+      const isoEval = await client.send('Runtime.evaluate', {
+        contextId: isolatedContextId,
+        expression: buildIsolatedBootstrapSource(bridgeNonce)
+      });
+      if (isoEval?.exceptionDetails) {
+        throw new Error(isoEval.exceptionDetails.text || 'Isolated bootstrap evaluation failed');
+      }
+      entry.rendererStamp = initialStamp;
+
+      const pageEval = await client.send('Runtime.evaluate', {
+        expression: PAGE_WORLD_OBSERVER_EXPRESSION
+      });
+      if (pageEval?.exceptionDetails) {
+        throw new Error(pageEval.exceptionDetails.text || 'Page observer bootstrap evaluation failed');
+      }
+
+      client.ws?.addEventListener?.('close', () => {
+        if (attached.get(target.id) === entry) {
+          attached.delete(target.id);
+          onTargetDisconnected?.(target.id);
+          if (attached.size === 0 && status.connected) {
+            setStatus({ connected: false, targets: 0, reason: 'disconnected', capabilities: null });
+          }
+        }
+      });
+
+      attached.set(target.id, entry);
+    } catch (err) {
+      try { unsubEvent?.(); } catch {}
+      if (entry && attached.get(target.id) === entry) {
         attached.delete(target.id);
-        onTargetDisconnected?.(target.id);
-        if (attached.size === 0 && status.connected) {
-          setStatus({ connected: false, targets: 0, reason: 'disconnected', capabilities: null });
-        }
       }
-    });
-
-    // Inject Isolated-World renderer first, then Page-World read-only observer (emits initial snapshot)
-    const initialStamp = readRendererStamp();
-    await client.send('Runtime.evaluate', {
-      contextId: isolatedContextId,
-      expression: buildIsolatedBootstrapSource(bridgeNonce)
-    });
-    entry.rendererStamp = initialStamp;
-    await client.send('Runtime.evaluate', {
-      expression: PAGE_WORLD_OBSERVER_EXPRESSION
-    });
-
-    attached.set(target.id, entry);
+      if (emittedTelemetry) {
+        try { onTargetDisconnected?.(target.id); } catch {}
+      }
+      try { client.close(); } catch {}
+      throw err;
+    }
   }
 
   async function sendHeartbeats() {
@@ -1669,7 +1806,7 @@ export function createCdpController({
     if (stopped) return;
     if (pollInFlight) return pollInFlight;
     pollInFlight = (async () => {
-      const portFile = findDevToolsActivePortFile();
+      const portFile = findPortFile();
       if (!portFile) {
         for (const id of [...attached.keys()]) await detachTarget(id, false);
         setStatus({ connected: false, targets: 0, reason: 'no_devtools_port_file', capabilities: null });
@@ -1678,7 +1815,7 @@ export function createCdpController({
 
       let port = 0;
       try {
-        port = Number(fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0]);
+        port = Number(readPort(portFile));
       } catch {
         setStatus({ connected: false, targets: 0, reason: 'port_file_unreadable', capabilities: null });
         return;
@@ -1690,7 +1827,7 @@ export function createCdpController({
 
       let hubs;
       try {
-        hubs = await discoverHubTargets(port, { host: '127.0.0.1', timeoutMs: 3000 });
+        hubs = await discoverTargets(port, { host: '127.0.0.1', timeoutMs: 3000 });
       } catch {
         for (const id of [...attached.keys()]) await detachTarget(id, false);
         setStatus({ connected: false, targets: 0, reason: 'cdp_unreachable', capabilities: null });
@@ -1763,6 +1900,7 @@ export function createCdpController({
       heartbeatTimer = setInterval(() => { void sendHeartbeats().catch(() => {}); }, heartbeatIntervalMs);
       heartbeatTimer.unref?.();
     },
+    pollOnce,
     pushNow,
     async stop() {
       stopped = true;

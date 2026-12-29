@@ -4,6 +4,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const UNBOUND_WORKSPACE_KEY = '__unbound__';
 const PROTECTED_SELECTOR = '[data-agy-ext-root],[data-agy-powertools-root],[data-agy-management-page]';
 const SIDEBAR_ROOT_SELECTOR = '[role="navigation"][aria-label="Sidebar"],[role="navigation"][data-agy-original-aria-label="Sidebar"]';
+const SIDEBAR_ANCHOR_SELECTOR = '[data-testid="conversation-list-sidebar"],[data-testid="sidebar-navigation-items"]';
 
 const TONE_COLOR = Object.freeze({
   success: 'var(--success,#22c55e)',
@@ -1203,8 +1204,19 @@ export function createSidebarRenderer(doc, {
     let mountBefore = sidebar.firstChild || null;
     const convList = sidebar.querySelector?.('[data-testid="conversation-list-sidebar"]');
     if (convList && convList.parentElement) {
-      mountParent = convList.parentElement;
-      mountBefore = convList;
+      // Climb single-child non-flex-col h-full wrappers (Antigravity 2.43+ wraps conversation-list-sidebar
+      // inside two block h-full divs beneath its flex-col scroll region) so the pinned box shares flex height cleanly.
+      let anchor = convList;
+      while (anchor.parentElement && anchor.parentElement !== sidebar) {
+        const parent = anchor.parentElement;
+        const parentCls = readElClassString(parent);
+        if (/\bflex-col\b/.test(parentCls)) break;
+        const nonOwnedSiblings = [...(parent.children || [])].filter((ch) => ch && ch !== unboundBoxEl && !isOwnedNode(ch));
+        if (nonOwnedSiblings.length > 1) break;
+        anchor = parent;
+      }
+      mountParent = anchor.parentElement || sidebar;
+      mountBefore = anchor;
     } else {
       const afterEl = sidebar.querySelector?.('[data-agy-powertools-root="sidebar-running-group"]')
         || sidebar.querySelector?.('[data-testid="sidebar-navigation-items"]');
@@ -1989,12 +2001,16 @@ export function createSidebarRenderer(doc, {
   }
 
   function getSidebarRoot() {
-    return doc.querySelector?.(SIDEBAR_ROOT_SELECTOR) || null;
+    const explicit = doc.querySelector?.(SIDEBAR_ROOT_SELECTOR);
+    if (explicit) return explicit;
+    const anchor = doc.querySelector?.(SIDEBAR_ANCHOR_SELECTOR);
+    return anchor?.closest?.('[role="navigation"],nav,aside') || anchor?.parentElement || null;
   }
 
   function nodeMatchesOrContainsSidebar(n) {
     if (!n || typeof n !== 'object') return false;
     if (n.matches?.(SIDEBAR_ROOT_SELECTOR) || n.querySelector?.(SIDEBAR_ROOT_SELECTOR)) return true;
+    if (n.matches?.(SIDEBAR_ANCHOR_SELECTOR) || n.querySelector?.(SIDEBAR_ANCHOR_SELECTOR)) return true;
     if (decoratedHeaders.has(n) || decoratedRows.has(n) || decoratedSurfaces.has(n)) return true;
     if (n.matches?.('[data-testid="project-header"], .agy-sidebar-row, [data-ptmod-sp-project-row]')) return true;
     if (n.querySelector?.('[data-testid="project-header"], .agy-sidebar-row, [data-ptmod-sp-project-row]')) return true;

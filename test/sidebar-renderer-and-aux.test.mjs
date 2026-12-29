@@ -13,13 +13,16 @@ import {
   HEARTBEAT_TTL_MS,
   PAGE_WORLD_OBSERVER_EXPRESSION,
   TELEMETRY_BINDING_NAME,
+  buildHubVerificationExpression,
   buildNavigateConversationExpression,
   buildPageWorldObserverExpression,
   buildRendererPayload,
   computeStableHeaderHid,
   createBindingActionRouter,
+  createCdpController,
   createTelemetryRouter,
   discoverHubTargets,
+  isHubPageTarget,
   isValidLoopbackDebuggerUrl,
   mergeHeaderIdentityMaps,
   readRendererStamp,
@@ -4121,4 +4124,406 @@ test('Aux Pane rejects UNBOUND_WORKSPACE_KEY on refresh-git and keeps unbound ca
   } finally {
     await srv.close();
   }
+});
+
+test('Antigravity 2.40+/2.43.0 HTTP Hub discovery accepts loopback Hub targets, rejects local preview tabs, and verifies Hub runtime markers', async () => {
+  const wsOk = (id) => `ws://127.0.0.1:52468/devtools/page/${id}`;
+
+  // Accepts Antigravity 2.40+ HTTP loopback Hub pages + legacy HTTPS Hubs
+  assert.equal(isHubPageTarget({ id: 'h-chat', type: 'page', title: 'Task - Antigravity', url: 'http://127.0.0.1:52471/c/d15dd5a4-edc5-4204-8d45-e87a00e80818?project=abc', webSocketDebuggerUrl: wsOk('H1') }, 52468), true);
+  assert.equal(isHubPageTarget({ id: 'h-home', type: 'page', title: 'Antigravity', url: 'http://127.0.0.1:52471/', webSocketDebuggerUrl: wsOk('H2') }, 52468), true);
+  assert.equal(isHubPageTarget({ id: 'h-wsl', type: 'page', title: 'Repo (WSL: Ubuntu)', url: 'http://localhost:52471/', webSocketDebuggerUrl: wsOk('H3') }, 52468), true);
+  assert.equal(isHubPageTarget({ id: 'h-cust', type: 'page', title: 'Custom', url: 'http://127.0.0.1:52471/customizations', webSocketDebuggerUrl: wsOk('H4') }, 52468), true);
+  assert.equal(isHubPageTarget({ id: 'h-https', type: 'page', title: '', url: 'https://127.0.0.1:4444/c/1', webSocketDebuggerUrl: wsOk('H5') }, 52468), true);
+
+  // Rejects embedded local web-dev preview tabs, portless HTTP, credentials in URL, non-loopback, and iframes
+  assert.equal(isHubPageTarget({ id: 'preview', type: 'page', title: '卡网导航 · 海外站', url: 'http://localhost:3002/', webSocketDebuggerUrl: wsOk('P1') }, 52468), false);
+  assert.equal(isHubPageTarget({ id: 'noport', type: 'page', title: 'Antigravity', url: 'http://127.0.0.1/c/abc', webSocketDebuggerUrl: wsOk('P2') }, 52468), false);
+  assert.equal(isHubPageTarget({ id: 'creds', type: 'page', title: 'Antigravity', url: 'http://user:pass@127.0.0.1:52471/c/abc', webSocketDebuggerUrl: wsOk('P3') }, 52468), false);
+  assert.equal(isHubPageTarget({ id: 'remote', type: 'page', title: 'Antigravity', url: 'http://example.com:52471/c/abc', webSocketDebuggerUrl: wsOk('P4') }, 52468), false);
+  assert.equal(isHubPageTarget({ id: 'iframe', type: 'iframe', title: 'Antigravity', url: 'http://127.0.0.1:52471/c/abc', webSocketDebuggerUrl: wsOk('P5') }, 52468), false);
+
+  const discovered = await discoverHubTargets(52468, {
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ([
+        { id: 'preview', type: 'page', title: 'Local Dev App', url: 'http://localhost:3002/', webSocketDebuggerUrl: wsOk('PREVIEW') },
+        { id: 'hub243', type: 'page', title: 'Demo - Antigravity', url: 'http://127.0.0.1:52471/c/abc-123', webSocketDebuggerUrl: wsOk('HUB243') },
+        { id: 'splash', type: 'page', title: 'data:text/html,...', url: 'data:text/html,<html></html>', webSocketDebuggerUrl: wsOk('SPLASH') }
+      ])
+    })
+  });
+  assert.deepEqual(discovered.map((t) => t.id), ['hub243']);
+
+  // Post-connect Hub verification rejects an embedded preview tab EVEN IF its User-Agent contains Antigravity/2.43.0
+  const expr = buildHubVerificationExpression('http://127.0.0.1:52471');
+  const runProbe = (overrides) => {
+    const sb = {
+      location: { origin: 'http://127.0.0.1:52471' },
+      navigator: { userAgent: 'Chrome/152.0 Antigravity/2.43.0' },
+      document: { querySelector: () => null },
+      Boolean,
+      ...overrides
+    };
+    sb.globalThis = sb;
+    return vm.runInNewContext(expr, sb);
+  };
+  assert.equal(runProbe({ electronNative: {} }), true);
+  assert.equal(runProbe({ createFileRoute: () => {} }), true);
+  assert.equal(runProbe({ document: { querySelector: (s) => (s.includes('conversation-list-sidebar') ? {} : null) } }), true);
+  // Embedded browser tab has Antigravity UA but NO electronNative/sshRemote/createFileRoute/sidebar testids -> MUST return false
+  assert.equal(runProbe({}), false);
+  // Mismatched origin -> MUST return false even with electronNative
+  assert.equal(runProbe({ location: { origin: 'http://localhost:3002' }, electronNative: {} }), false);
+});
+
+test('localized zh-CN Antigravity 2.43.0 DOM (aria-label="边栏", "消息输入框", nested flex-col wrappers) resolves sidebar, live agent, and unbound box layout', async () => {
+  // 1. Page-World observer discovers sidebar nav & active agentStateProvider on localized zh-CN DOM
+  const emitted = [];
+  const doc = new MockDocument();
+  const nav = doc.createElement('div');
+  nav.setAttribute('role', 'navigation');
+  nav.setAttribute('aria-label', '边栏');
+
+  const navItemsWrap = doc.createElement('div');
+  const navItems = doc.createElement('div');
+  navItems.setAttribute('data-testid', 'sidebar-navigation-items');
+  navItemsWrap.appendChild(navItems);
+
+  const flexColScroll = doc.createElement('div');
+  flexColScroll.setAttribute('class', 'relative flex-1 min-h-0 overflow-y-auto outline-none flex flex-col py-3');
+  const flex1Wrap = doc.createElement('div');
+  flex1Wrap.setAttribute('class', 'w-full relative flex-1 min-h-0 h-full');
+  const blockWrap = doc.createElement('div');
+  blockWrap.setAttribute('class', 'relative h-full w-full');
+  const convList = doc.createElement('div');
+  convList.setAttribute('data-testid', 'conversation-list-sidebar');
+  convList.setAttribute('class', 'relative w-full h-full overflow-y-auto px-2');
+  blockWrap.appendChild(convList);
+  flex1Wrap.appendChild(blockWrap);
+  flexColScroll.appendChild(flex1Wrap);
+
+  nav.appendChild(navItemsWrap);
+  nav.appendChild(flexColScroll);
+  doc.body.appendChild(nav);
+
+  // Unrelated header OUTSIDE the localized sidebar must NOT be tagged or emitted (proves localized findSidebarNav scoping — F-003)
+  const outsideHeader = doc.createElement('button');
+  outsideHeader.setAttribute('data-testid', 'project-header');
+  outsideHeader.__reactFiber$outside = {
+    tag: 10,
+    memoizedProps: { projectId: 'proj-outside', folderUri: 'file:///d:/Project/outside' },
+    return: null
+  };
+  doc.body.appendChild(outsideHeader);
+
+  // In-sidebar header inside localized aria-label="边栏"
+  const inSidebarContainer = doc.createElement('div');
+  inSidebarContainer.setAttribute('data-testid', 'project-header-container');
+  const inSidebarHeader = doc.createElement('button');
+  inSidebarHeader.setAttribute('data-testid', 'project-header');
+  inSidebarHeader.__reactFiber$inside = {
+    tag: 0,
+    memoizedProps: { projectId: 'proj-zh-1' },
+    return: null
+  };
+  inSidebarContainer.appendChild(inSidebarHeader);
+  convList.appendChild(inSidebarContainer);
+
+  // Earlier generic contenteditable with empty agentStateProvider MUST NOT shadow the later localized combobox composer (F-002)
+  const earlierDummyEditable = doc.createElement('div');
+  earlierDummyEditable.setAttribute('contenteditable', 'true');
+  earlierDummyEditable.__reactFiber$dummy = {
+    tag: 10,
+    memoizedProps: { value: { cascadeContext: { state: { agentStateProvider: { getState: () => ({ conversationId: '', status: 0 }) } } } } },
+    return: null
+  };
+  doc.body.appendChild(earlierDummyEditable);
+
+  // Localized Chinese composer combobox carrying agentStateProvider + Redux store + PMS + TanStack Router (F-002, F-003)
+  const composer = doc.createElement('div');
+  composer.setAttribute('contenteditable', 'true');
+  composer.setAttribute('role', 'combobox');
+  composer.setAttribute('aria-label', '消息输入框');
+  const reduxStore = {
+    getState: () => ({
+      trajectorySummaries: {
+        summaries: {
+          'conv-zh-redux': {
+            summary: 'Redux Only Task',
+            status: 1,
+            terminationReason: 4,
+            lastModifiedTime: { seconds: 1700000100, nanos: 0 },
+            trajectoryMetadata: { projectId: 'proj-zh-1' }
+          }
+        }
+      }
+    }),
+    subscribe: () => () => {}
+  };
+  const projectManagementService = {
+    projectsStateProvider: {
+      getState: () => ([
+        {
+          project: {
+            id: 'proj-zh-1',
+            name: '中文目录',
+            archived: false,
+            projectResources: {
+              resources: [{ type: { case: 'folderUri', value: 'file:///d%3A/Project/zh-demo' } }]
+            }
+          }
+        }
+      ]),
+      subscribe: () => () => {}
+    }
+  };
+  const agentStateProvider = {
+    getState: () => ({
+      conversationId: 'conv-zh-live',
+      status: 2,
+      waitingSteps: [],
+      turns: [{ startStepIndex: 0 }],
+      trajectorySlice: {
+        stepsSlice: { startIndex: 0 },
+        stepsInSlice: [{
+          status: 3,
+          step: { case: 'plannerResponse', value: { toolCalls: [{ name: 'update_steps', args: { steps: [{ title: 'Step 1', status: 'done' }, { title: 'Step 2', status: 'in_progress' }] } }] } }
+        }]
+      }
+    })
+  };
+  const navLoc = { pathname: '/c/other' };
+  const localizedRouter = {
+    buildRouteTree: () => {},
+    navigate: async (opts) => { navLoc.pathname = `/c/${opts.params.cascadeId}`; }
+  };
+  composer.__reactFiber$zh = {
+    tag: 10,
+    memoizedProps: {
+      value: {
+        store: reduxStore,
+        core: { projectManagementService },
+        cascadeContext: { state: { agentStateProvider } },
+        router: localizedRouter
+      }
+    },
+    return: null
+  };
+  doc.body.appendChild(composer);
+
+  const teleRouter = createTelemetryRouter({
+    expectedTargetId: 'hub-zh',
+    onTelemetry: (snap) => emitted.push(snap)
+  });
+  const sandbox = {
+    document: doc,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    decodeURIComponent,
+    [TELEMETRY_BINDING_NAME]: (raw) => {
+      assert.equal(teleRouter.handleBindingCall({ targetId: 'hub-zh', payload: raw }), true);
+    }
+  };
+  sandbox.globalThis = sandbox;
+  try {
+    vm.runInNewContext(PAGE_WORLD_OBSERVER_EXPRESSION, sandbox);
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0].capabilities.hasStore, true, 'Must discover Redux store on localized DOM');
+    assert.equal(emitted[0].capabilities.hasProjectService, true, 'Must discover PMS on localized DOM');
+    assert.equal(emitted[0].capabilities.projectsReadOk, true);
+    assert.equal(emitted[0].capabilities.hasAgentState, true, 'Must discover localized combobox agentStateProvider over earlier empty generic editable');
+    assert.ok(emitted[0].conversations.some((c) => c.id === 'conv-zh-redux'), 'Must emit Redux-only conversation');
+    const liveRow = emitted[0].conversations.find((c) => c.id === 'conv-zh-live');
+    assert.equal(liveRow?.liveUpdateSteps?.length, 2);
+    // Localized sidebar scoping: ONLY in-sidebar header is tagged & emitted, outside header stays untouched
+    assert.equal(emitted[0].headers.length, 1);
+    assert.equal(emitted[0].headers[0].projectId, 'proj-zh-1');
+    assert.equal(outsideHeader.getAttribute('data-ptmod-sp-hid'), null);
+  } finally {
+    sandbox.__ptmodSpPageDispose?.();
+  }
+
+  // Router reachable ONLY via localized combobox composer succeeds with confirmed: true
+  const navSandbox = {
+    document: doc,
+    location: navLoc,
+    encodeURIComponent,
+    Object,
+    String,
+    Boolean,
+    Promise
+  };
+  navSandbox.globalThis = navSandbox;
+  const navRes = JSON.parse(JSON.stringify(await vm.runInNewContext(buildNavigateConversationExpression('conv-zh-live', ''), navSandbox)));
+  assert.deepEqual(navRes, { ok: true, confirmed: true, method: 'tanstack_router' });
+
+  // 2. Sidebar renderer finds localized aria-label="边栏" sidebar AND mounts unbound box inside flex-col BEFORE flex1Wrap (not inside non-flex blockWrap)
+  const renderer = createSidebarRenderer(doc, {
+    sendAction: () => {},
+    globalObj: {},
+    heartbeatTtlMs: 0
+  });
+  const snap = {
+    mappingRevision: 1,
+    settings: { showUnboundBox: true, showConversationBadges: true, tintSidebarRows: true, replaceNativeIcons: true },
+    headersByHid: {},
+    unboundProject: {
+      workspaceKey: UNBOUND_WORKSPACE_KEY,
+      workspacePath: '',
+      displayName: '无目录会话',
+      isUnbound: true,
+      totalVisibleTasks: 1,
+      completedTaskCount: 0,
+      remainingTaskCount: 1,
+      unknownTaskCount: 0,
+      headlineStatus: 'running',
+      compactProgress: { visible: true, tone: 'primary', text: '0/1', dotTone: 'primary' },
+      git: null,
+      compactGit: { visible: false, tone: 'muted', iconKind: 'none', text: '' },
+      tasks: [{
+        conversationId: 'conv-zh-live',
+        taskKey: 'conv-zh-live',
+        title: '中文测试会话',
+        workspaceKey: UNBOUND_WORKSPACE_KEY,
+        workspacePath: '',
+        effectiveStatus: 'running',
+        completedSteps: 1,
+        totalSteps: 2,
+        remainingSteps: 1,
+        skippedSteps: 0,
+        badge: { visible: true, tone: 'primary', icon: '●', text: '● 1/2' },
+        compactStep: { visible: true, tone: 'primary', text: '1/2' }
+      }],
+      allTasks: []
+    },
+    tasksByConversationId: {},
+    conversationWorkspaceById: { 'conv-zh-live': UNBOUND_WORKSPACE_KEY }
+  };
+
+  renderer.applySnapshot(snap);
+  const box = nav.querySelector('[data-ptmod-sp-role="unbound-box"]');
+  assert.ok(box, 'Unbound box must mount on localized aria-label="边栏" sidebar');
+  assert.equal(box.parentNode, flexColScroll, 'Unbound box must climb single-child h-full wrappers into flex-col container');
+  assert.equal(box.nextSibling, flex1Wrap, 'Unbound box must sit directly before the flex-1 folder-list wrapper');
+
+  // Re-applying snapshot keeps box stably in place without moving/rebuilding
+  renderer.applySnapshot(snap);
+  assert.equal(flexColScroll.children[0], box);
+  assert.equal(flexColScroll.children[1], flex1Wrap);
+
+  renderer.dispose();
+  assert.equal(nav.querySelector('[data-ptmod-sp-role="unbound-box"]'), null);
+});
+
+test('createCdpController closes sockets and invalidates provisional telemetry on bootstrap command rejection or exceptionDetails (F-001)', async () => {
+  const hubTarget = {
+    id: 'hub-fail-test',
+    type: 'page',
+    title: 'Demo - Antigravity',
+    url: 'http://127.0.0.1:52471/c/conv-1',
+    webSocketDebuggerUrl: 'ws://127.0.0.1:52468/devtools/page/HUBFAIL'
+  };
+
+  async function runScenario(mode) {
+    let closed = 0;
+    let createWorldCalls = 0;
+    let addBindingCalls = 0;
+    const disconnectedIds = [];
+    const receivedTelemetry = [];
+    const eventListeners = new Set();
+
+    const fakeClient = {
+      ws: { addEventListener() {} },
+      onEvent(fn) {
+        eventListeners.add(fn);
+        return () => eventListeners.delete(fn);
+      },
+      async send(method, params = {}) {
+        if (method === 'Page.enable' || method === 'Runtime.enable') return {};
+        if (method === 'Runtime.evaluate' && !params.contextId && String(params.expression || '').includes('electronNative')) {
+          return { result: { value: mode !== 'non_hub' } };
+        }
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main-frame' } } };
+        if (method === 'Page.createIsolatedWorld') {
+          createWorldCalls++;
+          return { executionContextId: 42 };
+        }
+        if (method === 'Runtime.addBinding') {
+          addBindingCalls++;
+          return {};
+        }
+        if (method === 'Runtime.evaluate' && params.contextId === 42) {
+          if (mode === 'iso_reject') throw new Error('CDP timeout: Runtime.evaluate');
+          if (mode === 'iso_exception') return { exceptionDetails: { text: 'SyntaxError in isolated renderer' } };
+          return { result: { type: 'undefined' } };
+        }
+        if (method === 'Runtime.evaluate' && !params.contextId) {
+          // Simulate provisional telemetry firing before page bootstrap fails with exceptionDetails
+          for (const fn of [...eventListeners]) {
+            fn({
+              method: 'Runtime.bindingCalled',
+              params: {
+                name: TELEMETRY_BINDING_NAME,
+                payload: JSON.stringify({ kind: 'telemetry_snapshot', projects: [], conversations: [], headers: [], capabilities: {} })
+              }
+            });
+          }
+          if (mode === 'page_exception') return { exceptionDetails: { text: 'ReferenceError in page observer' } };
+          return { result: { type: 'undefined' } };
+        }
+        return {};
+      },
+      close() { closed++; }
+    };
+
+    const controller = createCdpController({
+      getConversationMap: () => ({}),
+      resolveWorkspaceForConversation: () => null,
+      onTelemetry: (_tid, snap) => receivedTelemetry.push(snap),
+      onTargetDisconnected: (tid) => disconnectedIds.push(tid),
+      findPortFile: () => 'fake-port-file',
+      readPort: () => 52468,
+      discoverTargets: async () => [hubTarget],
+      connectSocket: async () => fakeClient
+    });
+
+    await controller.pollOnce(() => ({ projects: [], tasksByConversationId: {}, settings: {} }));
+    const st = controller.getStatus();
+    await controller.stop();
+    return { closed, createWorldCalls, addBindingCalls, disconnectedIds, receivedTelemetry, status: st };
+  }
+
+  // 1. Non-Hub target rejected before createIsolatedWorld / addBinding and socket closed
+  const sNonHub = await runScenario('non_hub');
+  assert.equal(sNonHub.closed, 1);
+  assert.equal(sNonHub.createWorldCalls, 0);
+  assert.equal(sNonHub.addBindingCalls, 0);
+  assert.equal(sNonHub.status.connected, false);
+
+  // 2. Rejected isolated bootstrap command closes socket and does not mark target connected
+  const sIsoReject = await runScenario('iso_reject');
+  assert.equal(sIsoReject.closed, 1);
+  assert.equal(sIsoReject.status.connected, false);
+
+  // 3. Isolated bootstrap exceptionDetails closes socket and does not mark target connected
+  const sIsoEx = await runScenario('iso_exception');
+  assert.equal(sIsoEx.closed, 1);
+  assert.equal(sIsoEx.status.connected, false);
+
+  // 4. Page-World bootstrap exceptionDetails closes socket, invalidates provisional telemetry via onTargetDisconnected, and leaves status disconnected
+  const sPageEx = await runScenario('page_exception');
+  assert.equal(sPageEx.closed, 1);
+  assert.equal(sPageEx.status.connected, false);
+  assert.deepEqual(sPageEx.disconnectedIds, ['hub-fail-test']);
 });
